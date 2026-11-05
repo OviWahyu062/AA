@@ -100,6 +100,7 @@ import qrcode
 import extra_streamlit_components as stx
 from google.oauth2.service_account import Credentials
 from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaIoBaseUpload
 from gspread.utils import rowcol_to_a1
 from reportlab.lib import colors
@@ -2664,6 +2665,28 @@ class DriveStorageError(RuntimeError):
     pass
 
 
+def _format_drive_error(exc: Exception) -> str:
+    """Return actionable Google Drive error details without exposing credentials."""
+    status = getattr(getattr(exc, "resp", None), "status", None)
+    detail = ""
+    content = getattr(exc, "content", b"")
+    try:
+        raw = content.decode("utf-8", errors="replace") if isinstance(content, bytes) else str(content)
+        payload = json.loads(raw) if raw else {}
+        error_payload = payload.get("error", {}) if isinstance(payload, dict) else {}
+        message = str(error_payload.get("message", "")).strip()
+        errors = error_payload.get("errors", []) if isinstance(error_payload, dict) else []
+        reasons = [str(item.get("reason", "")).strip() for item in errors if isinstance(item, dict) and item.get("reason")]
+        detail = "; ".join([*reasons, message]).strip("; ")
+    except Exception:
+        detail = str(exc).strip()
+
+    detail = " ".join(detail.split())[:500]
+    if status is not None:
+        return f"Google Drive menolak permintaan (HTTP {status}). {detail or type(exc).__name__}"
+    return f"{type(exc).__name__}: {detail or 'Tidak ada detail tambahan dari Google Drive.'}"
+
+
 @st.cache_resource(show_spinner=False)
 def get_drive_service():
     try:
@@ -2671,7 +2694,10 @@ def get_drive_service():
         creds = Credentials.from_service_account_info(info, scopes=DRIVE_SCOPES)
         return build("drive", "v3", credentials=creds, cache_discovery=False)
     except Exception as exc:
-        raise DriveStorageError("Google Drive API tidak dapat diinisialisasi.") from exc
+        raise DriveStorageError(
+            f"Google Drive API tidak dapat diinisialisasi ({type(exc).__name__}: {str(exc)[:300]}). "
+            "Periksa struktur [gcp_service_account] dan validitas key pada Streamlit Secrets."
+        ) from exc
 
 
 def drive_configured() -> bool:
@@ -2695,7 +2721,8 @@ def upload_file(data: bytes, filename: str, mime_type: str = "application/octet-
     media = MediaIoBaseUpload(io.BytesIO(data), mimetype=mime_type, resumable=False)
     metadata = {"name": safe_name, "parents": [folder_id]}
     try:
-        result = get_drive_service().files().create(
+        service = get_drive_service()
+        result = service.files().create(
             body=metadata,
             media_body=media,
             fields="id,webViewLink",
@@ -2704,14 +2731,21 @@ def upload_file(data: bytes, filename: str, mime_type: str = "application/octet-
         file_id = result["id"]
         make_public = bool(st.secrets.get(DRIVE_PUBLIC_SECRET_KEY, False))
         if make_public:
-            get_drive_service().permissions().create(
+            service.permissions().create(
                 fileId=file_id,
                 body={"role": "reader", "type": "anyone"},
                 supportsAllDrives=True,
             ).execute()
         return result.get("webViewLink") or f"https://drive.google.com/file/d/{file_id}/view"
+    except DriveStorageError:
+        raise
+    except HttpError as exc:
+        raise DriveStorageError(_format_drive_error(exc)) from exc
     except Exception as exc:
-        raise DriveStorageError("Upload gambar ke Google Drive gagal.") from exc
+        raise DriveStorageError(
+            f"Upload gambar gagal ({type(exc).__name__}: {str(exc)[:400]}). "
+            "Periksa akses folder, Drive API, dan konfigurasi Google Drive."
+        ) from exc
 
 
 
