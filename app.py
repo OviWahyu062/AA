@@ -2455,7 +2455,7 @@ SAP_REQUIRED_FIELDS = [
 _SAP_SETUP_LOCK = threading.Lock()
 
 
-def sap_ready_formula(headers: list[str], separator: str = ",", *, enforce_length: bool = True, enforce_no_spaces: bool = True, require_code: bool = True, legacy_no_spaces: bool = False) -> str:
+def sap_ready_formula(headers: list[str], separator: str = ",", *, enforce_length: bool = True, enforce_no_spaces: bool = True, require_code: bool = True, legacy_no_spaces: bool = False, show_incomplete: bool = True) -> str:
     """A single spill formula projects approved rows from the source of truth."""
     lookup = _header_lookup(headers)
     def col(field: str) -> str:
@@ -2471,7 +2471,15 @@ def sap_ready_formula(headers: list[str], separator: str = ",", *, enforce_lengt
     blank = fn("IF", nonempty, '""', '""')
     def as_text(field: str) -> str:
         return fn("IF", col(field) + '=""', '""', fn("TO_TEXT", col(field)))
-    final = as_text("material_description_final")
+    stored_final = as_text("material_description_final")
+    final = stored_final
+    if show_incomplete:
+        # Historical final items may predate the stored-final field. Show the
+        # latest stored value for review; never claim a fallback is SAP-ready.
+        current = as_text("material_description_current")
+        original = as_text("material_description_original")
+        final = fn("IF", fn("LEN", fn("TRIM", stored_final)) + ">0", stored_final,
+                   fn("IF", fn("LEN", fn("TRIM", current)) + ">0", current, original))
     loc = as_text("storage_location")
     # Restore four-digit storage location for legacy rows stored as numbers.
     loc = fn("IF", loc + '=""', '""', fn("IF", fn("REGEXMATCH", loc, '"^[0-9]{1,4}$"'), fn("RIGHT", '"0000"&' + loc, '4'), loc))
@@ -2494,6 +2502,18 @@ def sap_ready_formula(headers: list[str], separator: str = ",", *, enforce_lengt
     if enforce_no_spaces:
         bad_format = fn("IF", no_space_format, '0', '1')
     validation = fn("IF", '(' + '+'.join('(' + term + ')' for term in missing + [invalid, bad_format]) + ')>0', '"PERLU CEK"', '"LENGKAP (atribut tersedia)"')
+    if show_incomplete:
+        # Keep all final-approved items visible, but explicitly flag blockers.
+        no_code = fn("LEN", fn("TRIM", as_text("Kode Material SAP"))) + "=0"
+        no_final = fn("LEN", fn("TRIM", stored_final)) + "=0"
+        bad_attributes = '(' + '+'.join('(' + term + ')' for term in missing + [invalid, bad_format]) + ')>0'
+        reasons = '&'.join([
+            fn("IF", no_code, '"KODE BELUM TERBIT; "', '""'),
+            fn("IF", no_final, '"DESKRIPSI FINAL BELUM TERSIMPAN; "', '""'),
+            fn("IF", bad_attributes, '"ATRIBUT / DESKRIPSI PERLU CEK; "', '""'),
+        ])
+        validation = fn("IF", '(' + '+'.join('(' + term + ')' for term in [no_code, no_final, bad_attributes]) + ')>0',
+                        '"BELUM SIAP SAP - "&' + reasons, '"LENGKAP (atribut tersedia)"')
     fields = [rid, as_text("area"), as_text("Kode Material SAP"), as_text("material_type"), final,
               blank, as_text("material_group"), as_text("uom"), as_text("site_code"),
               *([blank] * 9), as_text("profit_center"), as_text("site_code"), loc,
@@ -2505,11 +2525,11 @@ def sap_ready_formula(headers: list[str], separator: str = ",", *, enforce_lengt
     status = fn("REGEXREPLACE", fn("UPPER", fn("TRIM", col("status"))), '"[^A-Z0-9]+"', '"_"')
     accepted = fn("REGEXMATCH", status, '"^(APPROVED_FINAL|FINAL_APPROVED|APPROVED)$"')
     eligible = [nonempty, accepted]
-    if require_code:
+    if require_code and not show_incomplete:
         eligible.append(fn("LEN", fn("TRIM", as_text("Kode Material SAP"))) + ">0")
-    if enforce_length:
+    if enforce_length and not show_incomplete:
         eligible.extend([fn("LEN", final) + '>0', fn("LEN", final) + f'<={DESCRIPTION_MAX_LENGTH}'])
-    if enforce_no_spaces:
+    if enforce_no_spaces and not show_incomplete:
         eligible.append(no_space_format)
     return '=' + fn("ARRAYFORMULA", fn("IFNA", fn("FILTER", fn("HSTACK", *fields), *eligible), '""'))
 
@@ -2542,7 +2562,7 @@ def ensure_sap_ready_sheet() -> None:
                 old_formula = str(existing[1][0]).replace(" ", "")
                 alternate = "," if separator == ";" else ";"
                 current_formulas = {sap_ready_formula(headers, sep).replace(" ", "") for sep in (separator, alternate)}
-                previous_formulas = {sap_ready_formula(headers, sep, enforce_length=length, enforce_no_spaces=no_spaces, require_code=code, legacy_no_spaces=legacy).replace(" ", "")
+                previous_formulas = {sap_ready_formula(headers, sep, enforce_length=length, enforce_no_spaces=no_spaces, require_code=code, legacy_no_spaces=legacy, show_incomplete=False).replace(" ", "")
                                      for sep in (separator, alternate) for length in (False, True)
                                      for no_spaces in (False, True) for code in (False, True) for legacy in (False, True)}
                 if old_formula not in current_formulas | previous_formulas:
@@ -8708,10 +8728,10 @@ def _render_app() -> None:
             st.warning(f"Master Kode Material / kategori belum siap: {exc}")
             if st.button("Sinkronisasi Master Kode Material", key="retry_material_code_master"):
                 st.rerun()
-    if not st.session_state.get("sap_ready_material_code_checked_v4", False):
+    if not st.session_state.get("sap_ready_material_code_checked_v5_show_final_history", False):
         try:
             ensure_sap_ready_sheet()
-            st.session_state["sap_ready_material_code_checked_v4"] = True
+            st.session_state["sap_ready_material_code_checked_v5_show_final_history"] = True
         except Exception as exc:
             st.warning(f"SAP READY belum tersedia: {exc}")
             if st.button("Coba ulang SAP READY", key="retry_sap_ready"):
