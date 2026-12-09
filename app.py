@@ -1955,14 +1955,17 @@ def aggregate_item_status(items: pd.DataFrame) -> str:
     return statuses[0]
 
 
+def material_code_value(value: Any) -> str:
+    value = _description_part(value)
+    return "" if value in {"-", "--"} else value
+
+
 def material_result_summary(items: pd.DataFrame) -> list[dict[str, str]]:
     """Per-item public result; never expose draft codes before final approval."""
     results = []
     for _, item in items.iterrows():
         status = canonical_status(item.get("status", ""))
-        code = _description_part(item.get("kode_material_sap", ""))
-        if code == "-":
-            code = ""
+        code = material_code_value(item.get("kode_material_sap", ""))
         if status == STATUS_APPROVED_FINAL:
             value = code or "Approved Final - kode belum terbit; pemulihan oleh PIC Persediaan (L3)"
         elif status == STATUS_REJECTED:
@@ -3187,14 +3190,23 @@ def parse_code_master(values: list[list[Any]]) -> tuple[dict, dict, dict]:
             counters[prefix] = (int(last), row_no)
     return groups, classes, counters
 
+def canonical_material_classification(value: Any, classes: dict) -> str:
+    raw = _description_part(value).casefold()
+    if not raw:
+        return ""
+    return next((name for name, letter in classes.items()
+                 if raw in {name.casefold(), letter.casefold(),
+                            (letter + " - " + name).casefold()}), "")
+
+
 def resolve_material_prefix(group: Any, classification: str, master: tuple) -> tuple[str, str]:
     groups, classes, counters = master
     key = material_group_key(group)
     sub, suffix = groups.get(key, ("", ""))
     if not re.fullmatch(r"[A-Z]-[0-9]{3}-", suffix):
         raise ValueError(f"Material Group {key or group} belum memiliki mapping Sub Category yang valid. Cocokkan nama GROUP di Master Kode Material dengan kolom C:D sheet kategori.")
-    class_name = next((name for name in classes if name.casefold() == str(classification).strip().casefold()), None)
-    if class_name is None:
+    class_name = canonical_material_classification(classification, classes)
+    if not class_name:
         raise ValueError("Pilih Inventory Classification yang valid.")
     prefix = classes[class_name] + suffix
     if prefix not in counters:
@@ -3225,7 +3237,7 @@ def _cell_update(sheet_id: int, row_no: int, column_no: int, value: Any) -> dict
     return {"updateCells": {"start": {"sheetId": sheet_id, "rowIndex": row_no-1, "columnIndex": column_no-1},
                             "rows": [{"values": [{"userEnteredValue": raw}]}], "fields": "userEnteredValue"}}
 
-def commit_material_final(request_id: str, item_no: Any, user: dict, classification: str, updates: dict, history: dict, *, historical: bool = False) -> str:
+def commit_material_final(request_id: str, item_no: Any, user: dict, classification: str, updates: dict, history: dict, *, historical: bool = False, automatic_recovery: bool = False) -> str:
     # Caller holds the process-wide lock. Request, sequence and approval event
     # commit in ONE Google Sheets batch (all-or-nothing). Do not retry an ambiguous append.
     book = get_spreadsheet()
@@ -3246,16 +3258,17 @@ def commit_material_final(request_id: str, item_no: Any, user: dict, classificat
     expected = STATUS_APPROVED_FINAL if historical else STATUS_PENDING_L4
     if canonical_status(cell(row, "status")) != expected:
         raise ValueError("Item sudah berubah status. Refresh sebelum melanjutkan.")
-    if historical and str(cell(row, "Kode Material SAP")).strip():
+    if historical and material_code_value(cell(row, "Kode Material SAP")):
         raise ValueError("Item sudah memiliki kode material. Kode lama tidak boleh ditimpa.")
     ensure_category_reference()
     master = code_master_with_live_category(
         _google_retry(lambda: seq_ws.get_all_values()),
         _google_retry(lambda: book.worksheet(SHEET_CATEGORY).get_all_values()))
+    classification = canonical_material_classification(classification, master[1])
     sub, prefix = resolve_material_prefix(cell(row, "material_group"), classification, master)
     number = material_next_number(prefix, master, (cell(r, "Kode Material SAP") for r in values[1:]))
     code = f"{prefix}{number:05d}"
-    old_code = str(cell(row, "Kode Material SAP")).strip()
+    old_code = material_code_value(cell(row, "Kode Material SAP"))
     updates.update({"Kode Material SAP": code, "inventory_classification": classification,
                     "material_sub_category": sub, "material_code_prefix": prefix, "material_code_sequence": number,
                     "PIC Input SAP": "AUTO / " + str(user.get("username", "")),
@@ -3268,7 +3281,7 @@ def commit_material_final(request_id: str, item_no: Any, user: dict, classificat
     if historical:
         history = {"timestamp": iso_now(), "username": user.get("username", ""),
                    "role": user.get("role", ""), "activity": "MATERIAL_CODE_BACKFILL",
-                   "request_id": request_id, "description": f"Item {item_no}: {code}; penerbitan kode historis setelah verifikasi PIC."}
+                   "request_id": request_id, "description": f"Item {item_no}: {code}; " + ("sinkronisasi otomatis item final dengan klasifikasi tersimpan." if automatic_recovery else "penerbitan kode historis setelah verifikasi PIC.")}
     normalized = {normalize_header(k): v for k,v in history.items()}
     requests.append({"appendCells": {"sheetId": history_ws.id,
                        "rows": [{"values": [{"userEnteredValue": {"stringValue": str(normalized.get(normalize_header(h), ""))}} for h in history_headers]}],
@@ -3299,7 +3312,7 @@ def issue_historical_material_code(request_id: str, item_no: Any, user: dict, cl
         item = service.get_item(request_id, item_no, fresh=True)
         if not item or canonical_status(item.get("status")) != STATUS_APPROVED_FINAL:
             raise ValueError("Hanya item Approved Final yang dapat diterbitkan kode historisnya.")
-        if _description_part(item.get("kode_material_sap", "")):
+        if material_code_value(item.get("kode_material_sap", "")):
             raise ValueError("Kode material sudah tersedia dan tidak akan diubah.")
         final = final_material_description(item)
         errors = material_description_errors(final)
@@ -3316,6 +3329,116 @@ def issue_historical_material_code(request_id: str, item_no: Any, user: dict, cl
                                      {"material_description_final": final}, {}, historical=True)
 
 
+def historical_material_plan(item: dict, master: tuple, all_items: list[dict]) -> tuple[str, str, list[str]]:
+    """Only issue automatically when the existing final record is unambiguous.
+    Never infer an Inventory Classification from Material Type or Group alone.
+    """
+    final = final_material_description(item)
+    issues = material_description_errors(final)
+    missing = [label for field, label in SAP_REQUIRED_FIELDS if not _description_part(item.get(field, "")) or _description_part(item.get(field, "")) == "-"]
+    if missing:
+        issues.append("Atribut belum lengkap: " + ", ".join(missing))
+    if not _description_part(item.get("item_no")):
+        issues.append("Item No. belum tersedia")
+    raw_class = _description_part(item.get("inventory_classification"))
+    cls = canonical_material_classification(raw_class, master[1])
+    stored_prefix = _description_part(item.get("material_code_prefix")).upper()
+    if not cls and not raw_class and stored_prefix:
+        suffix = master[0].get(material_group_key(item.get("material_group")), ("", ""))[1]
+        matches = [name for name, letter in master[1].items() if letter + suffix == stored_prefix and stored_prefix in master[2]]
+        if len(matches) == 1:
+            cls = matches[0]
+    prefix = ""
+    if not cls:
+        issues.append("Inventory Classification belum terverifikasi; pilih pada akun L3")
+    else:
+        try:
+            _, prefix = resolve_material_prefix(item.get("material_group"), cls, master)
+            if stored_prefix and stored_prefix != prefix:
+                issues.append("Prefix tersimpan berbeda dengan kategori aktif; verifikasi L3")
+        except ValueError as exc:
+            issues.append(str(exc))
+    key = (str(item.get("request_id")), str(item.get("item_no")))
+    if final and not material_description_errors(final):
+        desc_key = final.strip().casefold()
+        group_key = material_group_key(item.get("material_group"))
+        for other in all_items:
+            other_key = (str(other.get("request_id")), str(other.get("item_no")))
+            if other_key == key:
+                continue
+            if canonical_status(other.get("status")) != STATUS_APPROVED_FINAL:
+                continue
+            if (material_group_key(other.get("material_group")) == group_key
+                    and final_material_description(other).strip().casefold() == desc_key):
+                issues.append("Deskripsi dan Material Group sama dengan item final lain; periksa kemungkinan kode ganda di L3")
+                break
+    return cls, prefix, issues
+
+
+def sync_complete_final_material_codes(user: dict, service: RequestService) -> dict:
+    """Reconcile complete, already-final legacy rows, without replaying approval.
+    Called on L3/L4 login or explicit refresh; never from an unauthenticated session.
+    """
+    with _MATERIAL_CODE_LOCK:
+        account = get_user(str(user.get("username", "")), fresh=True)
+        if not account or normalize_role(account.get("role", "")) not in {ROLE_L3, ROLE_L4}:
+            raise PermissionError("Sinkronisasi kode hanya untuk L3/L4.")
+        all_items = service.get_items_df(fresh=True)
+        scoped = apply_request_scope(all_items, account.get("role", ""), account.get("username", ""), account.get("area", ""))
+        eligible = scoped[(scoped["status"].map(canonical_status) == STATUS_APPROVED_FINAL) & (scoped["kode_material_sap"].map(material_code_value) == "")]
+        result = {"issued": [], "blocked": []}
+        if eligible.empty:
+            return result
+        master = read_material_code_master()
+        ensure_sheet_columns(SHEET_REQUESTS, REQUEST_HEADERS)
+        ensure_sheet_columns(SHEET_AUDIT, AUDIT_HEADERS)
+        ensure_sap_ready_sheet()
+        records = all_items.to_dict("records")
+        for item in eligible.to_dict("records"):
+            rid, ino = str(item.get("request_id", "")), item.get("item_no", "")
+            cls, prefix, issues = historical_material_plan(item, master, records)
+            label = f"{rid} / Item {ino}"
+            if issues:
+                result["blocked"].append((label, "; ".join(issues)))
+                continue
+            try:
+                _assert_area_access(account, item)
+                final = final_material_description(item)
+                code = commit_material_final(rid, ino, account, cls,
+                        {"material_description_final": final, "material_description_current": final},
+                        {}, historical=True, automatic_recovery=True)
+                result["issued"].append((label, code))
+            except Exception as exc:
+                result["blocked"].append((label, str(exc)))
+                # An uncertain remote write must not be followed by more allocations.
+                if isinstance(exc, SheetsServiceError):
+                    break
+        return result
+
+
+def render_final_code_sync(user: dict, request_service: RequestService) -> None:
+    if normalize_role(user.get("role", "")) not in {ROLE_L3, ROLE_L4}:
+        return
+    key = "final_code_reconciliation_v1"
+    if key not in st.session_state:
+        try:
+            with st.spinner("Sinkronisasi kode material pengajuan final..."):
+                st.session_state[key] = sync_complete_final_material_codes(user, request_service)
+        except Exception as exc:
+            st.session_state[key] = {"issued": [], "blocked": [("Sinkronisasi", str(exc))]}
+    result = st.session_state[key]
+    if result["issued"]:
+        st.success(f"{len(result['issued'])} kode material pengajuan final berhasil diterbitkan otomatis.")
+    if result["blocked"]:
+        with st.expander(f"Kode belum terbit: {len(result['blocked'])} item / kendala", expanded=False):
+            st.dataframe(pd.DataFrame(result["blocked"], columns=["Item", "Penyebab / tindakan"]), hide_index=True, use_container_width=True)
+            st.caption("Item yang belum lengkap tetap tampil di SAP READY. Klasifikasi yang belum tersedia harus diverifikasi L3; kode tidak dibuat dengan tebakan.")
+    if st.button("Sinkronkan kode material final", key="sync_final_codes_button"):
+        st.session_state.pop(key, None)
+        clear_data_cache()
+        st.rerun()
+
+
 def render_historical_code_recovery(user: dict, request_service: RequestService) -> None:
     if normalize_role(user.get("role", "")) != ROLE_L3:
         return
@@ -3323,11 +3446,11 @@ def render_historical_code_recovery(user: dict, request_service: RequestService)
     if items.empty:
         return
     eligible = items[(items["status"].map(canonical_status) == STATUS_APPROVED_FINAL) &
-                     (items["kode_material_sap"].map(_description_part) == "")]
+                     (items["kode_material_sap"].map(material_code_value) == "")]
     if eligible.empty:
         return
     with st.expander(f"Pemulihan Kode Material Pengajuan Lama ({len(eligible)} item belum berkode)", expanded=True):
-        st.warning(f"{len(eligible)} item telah Approved Final tetapi belum memiliki Kode Material SAP. Item ini belum dapat masuk SAP READY.")
+        st.warning(f"{len(eligible)} item telah Approved Final tetapi belum memiliki Kode Material SAP. Item tetap terlihat di SAP READY, tetapi belum siap diunggah ke SAP.")
         st.caption("Tidak perlu mengulang approval. Verifikasi klasifikasi, nomor terakhir, dan keberadaan kode di SAP/CENTRA sebelum penerbitan.")
         records = eligible.to_dict("records")
         options = {f'{r["request_id"]} / Item {r["item_no"]} / {r.get("material_description_final", "")}': r for r in records}
@@ -3362,7 +3485,7 @@ def render_historical_code_recovery(user: dict, request_service: RequestService)
             if not classes:
                 st.warning("Mapping kategori atau nomor awal belum tersedia untuk Material Group item ini.")
                 return
-            stored = _description_part(item.get("inventory_classification", ""))
+            stored = canonical_material_classification(item.get("inventory_classification", ""), master[1])
             choices = ["-- Pilih Classification --"] + classes
             classification = st.selectbox("Inventory Classification terverifikasi", choices,
                                            index=choices.index(stored) if stored in choices else 0,
@@ -3375,6 +3498,7 @@ def render_historical_code_recovery(user: dict, request_service: RequestService)
             if st.button("Terbitkan kode historis", disabled=not verified, key="historic_code_issue"):
                 code = issue_historical_material_code(str(item["request_id"]), item["item_no"], user, classification)
                 st.session_state["approval_flash"] = f"Kode material {code} berhasil diterbitkan untuk pengajuan historis."
+                st.session_state.pop("final_code_reconciliation_v1", None)
                 st.rerun()
         except Exception as exc:
             st.error(str(exc))
@@ -6649,7 +6773,7 @@ def render_approval_page(user: dict, request_service: RequestService, approval_s
                 try:
                     master = read_material_code_master()
                     options = list(master[1])
-                    stored = str(item_row.get("inventory_classification", "") or "").strip()
+                    stored = canonical_material_classification(item_row.get("inventory_classification", ""), master[1])
                     classification = st.selectbox("Inventory Classification *", options,
                         index=options.index(stored) if stored in options else None,
                         placeholder="Pilih klasifikasi sesuai material",
@@ -6741,9 +6865,15 @@ def render_approval_page(user: dict, request_service: RequestService, approval_s
                         recommended_material_name=recommendation,
                         inventory_classification=classification,
                     )
+                    code_message = ""
+                    if next_status == STATUS_APPROVED_FINAL:
+                        saved = request_service.get_item(selected_request, selected_item_no, fresh=True) or {}
+                        issued_code = material_code_value(saved.get("kode_material_sap"))
+                        code_message = (f" Kode Material SAP: {issued_code}." if issued_code else
+                                        " Kode belum terkonfirmasi; sinkronkan kode material final.")
                     st.session_state["approval_flash"] = (
                         f"{selected_request} Item #{selected_item_no} berhasil disetujui. "
-                        f"Status baru: {status_label(next_status)}."
+                        f"Status baru: {status_label(next_status)}." + code_message
                     )
                 else:
                     approval_service.reject(
@@ -8728,10 +8858,10 @@ def _render_app() -> None:
             st.warning(f"Master Kode Material / kategori belum siap: {exc}")
             if st.button("Sinkronisasi Master Kode Material", key="retry_material_code_master"):
                 st.rerun()
-    if not st.session_state.get("sap_ready_material_code_checked_v5_show_final_history", False):
+    if not st.session_state.get("sap_ready_material_code_checked_v6_reconcile", False):
         try:
             ensure_sap_ready_sheet()
-            st.session_state["sap_ready_material_code_checked_v5_show_final_history"] = True
+            st.session_state["sap_ready_material_code_checked_v6_reconcile"] = True
         except Exception as exc:
             st.warning(f"SAP READY belum tersedia: {exc}")
             if st.button("Coba ulang SAP READY", key="retry_sap_ready"):
@@ -8745,6 +8875,8 @@ def _render_app() -> None:
             st.warning(f"Tampilan worksheet belum dapat disederhanakan: {exc}")
             if st.button("Coba ulang pengaturan worksheet", key="retry_sheet_visibility"):
                 st.rerun()
+
+    render_final_code_sync(user, request_service)
 
     current_page = str(st.session_state.get("current_page", PAGE_DASHBOARD))
     if not page_allowed(str(user.get("role", "")), current_page):
