@@ -2557,8 +2557,9 @@ def ensure_sap_ready_sheet() -> None:
         clear_data_cache(SHEET_SAP_READY)
 
 
-# Source: 00 TEMPLATE PENDAFTARAN NAMA MATERIAL.xlsx (mtl grup, kategori, no urut, TEMPLATE C).
-# Candidate codes in TEMPLATE AI are not proof of issue and are not treated as issued codes.
+# Source: 00 TEMPLATE PENDAFTARAN NAMA MATERIAL.xlsx (mtl grup, kategori, no urut I2:J290).
+# Baseline sequence numbers are exactly the cached No. MAX values from no urut, not consolidated with TEMPLATE C.
+# Existing live counters and issued request codes are still protected from rollback.
 CODE_MASTER_HEADERS = ["record_type", "material_group", "sub_category", "classification", "prefix", "last_number"]
 CODE_GROUP_SEED = {'12-100': ['BBM', ''],
  '12-200': ['PELUMAS', ''],
@@ -2685,40 +2686,40 @@ CODE_CLASS_SEED = {'Spare Part': 'A',
  'ASET': 'G'}
 CODE_SEQUENCE_SEED = {'AA-001-': 2047,
  'AA-002-': 263,
- 'AA-003-': 10133,
- 'AA-004-': 7928,
- 'AA-005-': 5623,
+ 'AA-003-': 8914,
+ 'AA-004-': 7383,
+ 'AA-005-': 5055,
  'AA-006-': 1101,
- 'AA-007-': 8701,
+ 'AA-007-': 7145,
  'AA-008-': 1546,
  'AA-009-': 236,
- 'AA-010-': 1557,
- 'AA-011-': 1263,
- 'AA-012-': 3368,
- 'AA-013-': 1301,
- 'AA-014-': 1892,
- 'AA-015-': 6316,
- 'AA-016-': 1147,
+ 'AA-010-': 1405,
+ 'AA-011-': 1116,
+ 'AA-012-': 2951,
+ 'AA-013-': 1201,
+ 'AA-014-': 1668,
+ 'AA-015-': 5791,
+ 'AA-016-': 1077,
  'AA-017-': 163,
  'AA-018-': 1894,
  'AA-019-': 730,
  'AA-020-': 13,
  'AA-021-': 13,
  'AB-001-': 1290,
- 'AB-002-': 900,
- 'AB-003-': 2570,
+ 'AB-002-': 818,
+ 'AB-003-': 2411,
  'AB-004-': 997,
- 'AB-005-': 2566,
- 'AB-006-': 2132,
+ 'AB-005-': 2400,
+ 'AB-006-': 1963,
  'AB-007-': 1588,
  'AB-008-': 193,
  'AB-009-': 1523,
  'AB-010-': 379,
- 'AB-011-': 3354,
+ 'AB-011-': 2988,
  'AB-012-': 318,
  'AB-013-': 815,
  'AB-014-': 539,
- 'AB-015-': 585,
+ 'AB-015-': 558,
  'AB-016-': 243,
  'AB-017-': 16,
  'AB-018-': 656,
@@ -2755,7 +2756,7 @@ CODE_SEQUENCE_SEED = {'AA-001-': 2047,
  'AI-020-': 25,
  'AJ-001-': 1,
  'BA-001-': 195,
- 'BA-002-': 1313,
+ 'BA-002-': 1243,
  'BA-003-': 50,
  'BA-004-': 8,
  'BA-005-': 10,
@@ -2916,8 +2917,25 @@ def code_master_seed_rows() -> list[list[Any]]:
             + [["CLASS", "", "", name, letter, ""] for name, letter in CODE_CLASS_SEED.items()]
             + [["PREFIX", "", "", "", prefix, number] for prefix, number in CODE_SEQUENCE_SEED.items()])
 
+def _master_seed_plan(values: list[list[Any]]) -> tuple[int, list[list[Any]]]:
+    # Treat a newly created six-column grid with blank values as truly empty.
+    values = [list(r) for r in values]
+    while values and not any(str(v).strip() for v in values[-1]):
+        values.pop()
+    seed = code_master_seed_rows()
+    if not values:
+        return 1, seed
+    if list(values[0]) != CODE_MASTER_HEADERS:
+        raise SheetsServiceError("Header Master Kode Material berbeda. Data yang ada tidak ditimpa.")
+    groups, classes, counters = parse_code_master(values)
+    missing = [r for r in seed[1:] if (r[0] == "GROUP" and r[1] not in groups)
+               or (r[0] == "CLASS" and r[3] not in classes)
+               or (r[0] == "PREFIX" and r[4] not in counters)]
+    return len(values)+1, missing
+
+
 def ensure_material_code_master() -> None:
-    # Seed once, never reset a live counter or overwrite user-maintained references.
+    # Seed empty/partial sheets, preserving every existing row and live counter.
     with _MATERIAL_CODE_LOCK:
         book = get_spreadsheet()
         try:
@@ -2929,15 +2947,22 @@ def ensure_material_code_master() -> None:
                 ws = _google_retry(lambda: book.worksheet(SHEET_CODE_MASTER))
             clear_sheet_metadata_cache()
         values = _google_retry(lambda: ws.get_all_values())
-        if not values or (values == [CODE_MASTER_HEADERS]):
-            rows = code_master_seed_rows()
-            if ws.row_count < len(rows) or ws.col_count < len(CODE_MASTER_HEADERS):
-                _google_retry(lambda: ws.resize(rows=max(ws.row_count, len(rows)), cols=max(ws.col_count, len(CODE_MASTER_HEADERS))))
-            _google_retry(lambda: ws.update(rows, "A1", value_input_option="RAW"))
+        start, rows = _master_seed_plan(values)
+        if rows:
+            end = start + len(rows) - 1
+            if ws.row_count < end or ws.col_count < len(CODE_MASTER_HEADERS):
+                _google_retry(lambda: ws.resize(rows=max(ws.row_count, end), cols=max(ws.col_count, len(CODE_MASTER_HEADERS))))
+            # Explicit range and keyword args: stable across gspread versions.
+            _google_retry(lambda: ws.update(range_name=f"A{start}:F{end}", values=rows, value_input_option="RAW"))
             clear_data_cache(SHEET_CODE_MASTER)
             clear_header_cache()
-        elif values[0] != CODE_MASTER_HEADERS:
-            raise SheetsServiceError("Header Master Kode Material berbeda. Data yang ada tidak ditimpa.")
+            verified = _google_retry(lambda: ws.get_all_values())
+            _, remaining = _master_seed_plan(verified)
+            if remaining:
+                raise SheetsServiceError("Master Kode Material belum terisi lengkap. Coba sinkronisasi ulang.")
+        # Do not mark setup successful until the sheet can be parsed.
+        parse_code_master(_google_retry(lambda: ws.get_all_values()) if not rows else verified)
+
 
 def parse_code_master(values: list[list[Any]]) -> tuple[dict, dict, dict]:
     if not values or values[0] != CODE_MASTER_HEADERS:
@@ -2995,13 +3020,13 @@ def _cell_update(sheet_id: int, row_no: int, column_no: int, value: Any) -> dict
     return {"updateCells": {"start": {"sheetId": sheet_id, "rowIndex": row_no-1, "columnIndex": column_no-1},
                             "rows": [{"values": [{"userEnteredValue": raw}]}], "fields": "userEnteredValue"}}
 
-def commit_material_final(request_id: str, item_no: Any, user: dict, classification: str, updates: dict, history: dict) -> str:
+def commit_material_final(request_id: str, item_no: Any, user: dict, classification: str, updates: dict, history: dict, *, historical: bool = False) -> str:
     # Caller holds the process-wide lock. Request, sequence and approval event
     # commit in ONE Google Sheets batch (all-or-nothing). Do not retry an ambiguous append.
     book = get_spreadsheet()
     source = _google_retry(lambda: book.worksheet(SHEET_REQUESTS))
     seq_ws = _google_retry(lambda: book.worksheet(SHEET_CODE_MASTER))
-    history_ws = _google_retry(lambda: book.worksheet(SHEET_APPROVALS))
+    history_ws = _google_retry(lambda: book.worksheet(SHEET_AUDIT if historical else SHEET_APPROVALS))
     values = _google_retry(lambda: source.get_all_values())
     lookup = _header_lookup(values[0])
     def cell(row, name):
@@ -3013,8 +3038,11 @@ def commit_material_final(request_id: str, item_no: Any, user: dict, classificat
     if len(matches) != 1:
         raise SheetsServiceError("Request dan item harus unik sebelum final approval.")
     row_no, row = matches[0]
-    if canonical_status(cell(row, "status")) != STATUS_PENDING_L4:
-        raise ValueError("Item sudah berubah status. Refresh sebelum menyetujui.")
+    expected = STATUS_APPROVED_FINAL if historical else STATUS_PENDING_L4
+    if canonical_status(cell(row, "status")) != expected:
+        raise ValueError("Item sudah berubah status. Refresh sebelum melanjutkan.")
+    if historical and str(cell(row, "Kode Material SAP")).strip():
+        raise ValueError("Item sudah memiliki kode material. Kode lama tidak boleh ditimpa.")
     master = parse_code_master(_google_retry(lambda: seq_ws.get_all_values()))
     sub, prefix = resolve_material_prefix(cell(row, "material_group"), classification, master)
     number = material_next_number(prefix, master, (cell(r, "Kode Material SAP") for r in values[1:]))
@@ -3029,6 +3057,10 @@ def commit_material_final(request_id: str, item_no: Any, user: dict, classificat
     requests = [_cell_update(source.id, row_no, lookup[normalize_header(k)], v) for k,v in updates.items()]
     requests.append(_cell_update(seq_ws.id, master[2][prefix][1], 6, number))
     history_headers = _google_retry(lambda: history_ws.row_values(1))
+    if historical:
+        history = {"timestamp": iso_now(), "username": user.get("username", ""),
+                   "role": user.get("role", ""), "activity": "MATERIAL_CODE_BACKFILL",
+                   "request_id": request_id, "description": f"Item {item_no}: {code}; penerbitan kode historis setelah verifikasi PIC."}
     normalized = {normalize_header(k): v for k,v in history.items()}
     requests.append({"appendCells": {"sheetId": history_ws.id,
                        "rows": [{"values": [{"userEnteredValue": {"stringValue": str(normalized.get(normalize_header(h), ""))}} for h in history_headers]}],
@@ -3045,9 +3077,78 @@ def commit_material_final(request_id: str, item_no: Any, user: dict, classificat
         except Exception as verify_exc:
             raise SheetsServiceError("Final approval belum terkonfirmasi. Refresh dan periksa status item sebelum mencoba kembali.") from verify_exc
     finally:
-        for name in (SHEET_REQUESTS, SHEET_APPROVALS, SHEET_CODE_MASTER, SHEET_SAP_READY):
+        for name in (SHEET_REQUESTS, SHEET_APPROVALS, SHEET_AUDIT, SHEET_CODE_MASTER, SHEET_SAP_READY):
             clear_data_cache(name)
     return code
+
+def issue_historical_material_code(request_id: str, item_no: Any, user: dict, classification: str) -> str:
+    """Issue a code only for already-final, code-less items after explicit PIC verification."""
+    with _MATERIAL_CODE_LOCK:
+        account = get_user(str(user.get("username", "")), fresh=True)
+        if not account or normalize_role(account.get("role", "")) != ROLE_L3:
+            raise PermissionError("Penerbitan kode historis hanya untuk PIC Persediaan (L3).")
+        service = RequestService()
+        item = service.get_item(request_id, item_no, fresh=True)
+        if not item or canonical_status(item.get("status")) != STATUS_APPROVED_FINAL:
+            raise ValueError("Hanya item Approved Final yang dapat diterbitkan kode historisnya.")
+        if _description_part(item.get("kode_material_sap", "")):
+            raise ValueError("Kode material sudah tersedia dan tidak akan diubah.")
+        final = final_material_description(item)
+        errors = material_description_errors(final)
+        if errors:
+            raise ValueError("Deskripsi final historis tidak valid: " + " ".join(errors))
+        missing = [label for field, label in SAP_REQUIRED_FIELDS if not _description_part(item.get(field, ""))]
+        if missing:
+            raise ValueError("Atribut SAP belum lengkap: " + ", ".join(missing))
+        ensure_sheet_columns(SHEET_REQUESTS, REQUEST_HEADERS)
+        ensure_sheet_columns(SHEET_AUDIT, AUDIT_HEADERS)
+        resolve_material_prefix(item.get("material_group"), classification, read_material_code_master())
+        ensure_sap_ready_sheet()
+        return commit_material_final(request_id, item_no, account, classification,
+                                     {"material_description_final": final}, {}, historical=True)
+
+
+def render_historical_code_recovery(user: dict, request_service: RequestService) -> None:
+    if normalize_role(user.get("role", "")) != ROLE_L3:
+        return
+    with st.expander("Pemulihan Kode Material Pengajuan Lama", expanded=False):
+        st.caption("Khusus Approved Final yang belum punya kode. Pastikan item belum memiliki kode di SAP/CENTRA sebelum menerbitkan kode baru.")
+        items = request_service.get_scoped_items(user)
+        if items.empty:
+            st.info("Belum ada permohonan.")
+            return
+        eligible = items[(items["status"].map(canonical_status) == STATUS_APPROVED_FINAL) &
+                         (items["kode_material_sap"].map(_description_part) == "")]
+        if eligible.empty:
+            st.info("Tidak ada pengajuan final yang belum memiliki kode material.")
+            return
+        records = eligible.to_dict("records")
+        options = {f'{r["request_id"]} / Item {r["item_no"]} / {r.get("material_description_final", "")}': r for r in records}
+        selected = st.selectbox("Pilih item historis", list(options), key="historic_code_item")
+        item = options[selected]
+        try:
+            master = read_material_code_master()
+            classes = [c for c in master[1] if master[1][c] + master[0].get(material_group_key(item.get("material_group")), ("", ""))[1] in master[2]]
+            if not classes:
+                st.warning("Mapping kategori atau nomor awal belum tersedia untuk Material Group item ini.")
+                return
+            stored = _description_part(item.get("inventory_classification", ""))
+            choices = ["-- Pilih Classification --"] + classes
+            classification = st.selectbox("Inventory Classification terverifikasi", choices,
+                                           index=choices.index(stored) if stored in choices else 0,
+                                           key="historic_code_class_" + str(item["request_id"]) + "_" + str(item["item_no"]))
+            if classification not in classes:
+                return
+            _, prefix = resolve_material_prefix(item.get("material_group"), classification, master)
+            st.caption(f"Prefix: {prefix}. Nomor final dialokasikan saat tombol ditekan.")
+            verified = st.checkbox("Saya telah memastikan item belum memiliki kode di SAP/CENTRA dan nomor terakhir master sesuai data terkini.", key="historic_code_confirm_" + str(item["request_id"]) + "_" + str(item["item_no"]) + "_" + classification)
+            if st.button("Terbitkan kode historis", disabled=not verified, key="historic_code_issue"):
+                code = issue_historical_material_code(str(item["request_id"]), item["item_no"], user, classification)
+                st.session_state["approval_flash"] = f"Kode material {code} berhasil diterbitkan untuk pengajuan historis."
+                st.rerun()
+        except Exception as exc:
+            st.error(str(exc))
+
 
 def _serialize_material_action(method):
     # One Streamlit server process: serialize L3/L4 approval and rejection.
@@ -6171,6 +6272,7 @@ def render_approval_page(user: dict, request_service: RequestService, approval_s
         unsafe_allow_html=True,
     )
 
+    render_historical_code_recovery(user, request_service)
     queue = approval_service.get_workqueue(user)
     st.markdown('<div class="bima-vgap-12"></div>', unsafe_allow_html=True)
     with st.container(border=True):
@@ -8355,16 +8457,18 @@ def _render_app() -> None:
                 ensure_sheet_columns(SHEET_ACTIVITY, ACTIVITY_HEADERS)
         st.session_state["worksheets_checked_material_code_v1"] = True
 
-    if not st.session_state.get("material_code_master_checked_v1", False):
+    if not st.session_state.get("material_code_master_checked_v4_no_urut", False):
         try:
             ensure_material_code_master()
-            st.session_state["material_code_master_checked_v1"] = True
+            st.session_state["material_code_master_checked_v4_no_urut"] = True
         except Exception as exc:
             st.warning(f"Master Kode Material belum siap: {exc}")
-    if not st.session_state.get("sap_ready_material_code_checked_v2", False) and user.get("role") in {ROLE_L3, ROLE_L4}:
+            if st.button("Sinkronisasi Master Kode Material", key="retry_material_code_master"):
+                st.rerun()
+    if not st.session_state.get("sap_ready_material_code_checked_v3", False) and user.get("role") in {ROLE_L3, ROLE_L4}:
         try:
             ensure_sap_ready_sheet()
-            st.session_state["sap_ready_material_code_checked_v2"] = True
+            st.session_state["sap_ready_material_code_checked_v3"] = True
         except Exception as exc:
             st.warning(f"SAP READY belum tersedia: {exc}")
             if st.button("Coba ulang SAP READY", key="retry_sap_ready"):
