@@ -169,6 +169,17 @@ SHEET_AREA_SITE = "Master Area Site"
 SHEET_AUDIT = "Audit Log"
 SHEET_SEQUENCE = "System Sequence"
 SHEET_SAP_READY = "SAP READY"
+SHEET_CODE_MASTER = "Master Kode Material"
+
+# User-selected visibility; preserve all worksheets and leave unknown tabs untouched.
+VISIBLE_OPERATIONAL_SHEETS = (
+    SHEET_SAP_READY, SHEET_REQUESTS, SHEET_USERS,
+    SHEET_DOCUMENTS, SHEET_PROFILE, SHEET_CODE_MASTER,
+)
+HIDDEN_SUPPORT_SHEETS = (
+    SHEET_ACTIVITY, SHEET_APPROVALS, SHEET_MATERIAL_GROUP,
+    SHEET_AREA_SITE, SHEET_AUDIT, SHEET_SEQUENCE,
+)
 
 BASE_DIR = _RUNTIME_DIR
 ASSET_DIR = BASE_DIR / "assets"
@@ -346,32 +357,57 @@ def _description_part(value: Any) -> str:
     return re.sub(r"\s+", " ", text_value)
 
 
-def original_material_description(row: Any) -> str:
-    stored = _description_part(row.get("material_description_original", ""))
+def _raw_description_part(value: Any) -> str:
+    """Preserve whitespace exactly so invalid input cannot be silently cleaned."""
+    text_value = str(value or "")
+    if text_value.lower() in {"nan", "none", "null"}:
+        return ""
+    return text_value
+
+
+def submitted_material_description(row: Any) -> str:
+    """Join the three input fields without inserting spaces or cleaning input."""
+    stored = _raw_description_part(row.get("material_description_original", ""))
     if stored:
         return stored
-    return "; ".join(_description_part(row.get(k, "")) for k in ("brand", "material_name", "part_number"))
+    return ";".join(_raw_description_part(row.get(k, ""))
+                      for k in ("brand", "material_name", "part_number"))
+
+
+def original_material_description(row: Any) -> str:
+    stored = _raw_description_part(row.get("material_description_original", ""))
+    if stored:
+        return stored
+    return ";".join(_raw_description_part(row.get(k, "")) for k in ("brand", "material_name", "part_number"))
 
 
 def latest_material_description(row: Any) -> str:
-    return (_description_part(row.get("material_description_current", ""))
-            or _description_part(row.get("material_description_final", ""))
+    # Preserve internal spaces until the description has passed validation.
+    return (_raw_description_part(row.get("material_description_current", ""))
+            or _raw_description_part(row.get("material_description_final", ""))
             or original_material_description(row))
 
 
 def final_material_description(row: Any) -> str:
     if canonical_status(row.get("status", "")) != STATUS_APPROVED_FINAL:
         return ""
-    return _description_part(row.get("material_description_final", "")) or latest_material_description(row)
+    return _raw_description_part(row.get("material_description_final", "")) or latest_material_description(row)
 
 
 def material_description_errors(description: Any) -> list[str]:
-    value = _description_part(description)
+    # Spaces within a component are allowed; whitespace adjacent to a semicolon is not.
+    value = _raw_description_part(description)
     errors: list[str] = []
+    if re.search(r"\s;|;\s", value):
+        errors.append("Tidak boleh ada spasi sebelum atau sesudah titik koma (;). Spasi di dalam setiap bagian diperbolehkan.")
     if value.count(";") != 2 or any(not part.strip() for part in value.split(";")):
-        errors.append("Format wajib BRAND; NAMA BARANG; PART NUMBER (dipisahkan tepat dua titik koma).")
-    if len(value) > DESCRIPTION_MAX_LENGTH:
-        errors.append(f"Panjang deskripsi {len(value)} karakter, melebihi batas {DESCRIPTION_MAX_LENGTH} termasuk spasi dan titik koma.")
+        errors.append("Format wajib BRAND;NAMA BARANG;PART NUMBER (dipisahkan tepat dua titik koma).")
+    character_count = len(value)
+    if character_count > DESCRIPTION_MAX_LENGTH:
+        errors.append(
+            f"Panjang deskripsi {character_count} karakter, melebihi batas "
+            f"{DESCRIPTION_MAX_LENGTH} karakter termasuk spasi, titik koma dan tanda baca."
+        )
     if not value:
         errors.append("Deskripsi material tidak boleh kosong.")
     return errors
@@ -860,6 +896,11 @@ REQUEST_HEADERS = [
     "last_recommended_by",
     "last_action_level",
     "Kode Material SAP",
+    "inventory_classification",
+    "material_sub_category",
+    "material_code_prefix",
+    "material_code_sequence",
+    "previous_draft_sap_code",
     "PIC Input SAP",
     "Waktu Input Kode SAP",
     "Status Input SAP",
@@ -950,7 +991,7 @@ SEQUENCE_HEADERS = [
 
 SHEET_SCHEMAS = {
     SHEET_USERS: USERS_HEADERS,
-    SHEET_ACTIVITY: ACTIVITY_HEADERS,
+    # Legacy activity snapshot is optional; retain/sync it only when already present.
     SHEET_REQUESTS: REQUEST_HEADERS,
     SHEET_APPROVALS: APPROVAL_HEADERS,
     SHEET_DOCUMENTS: DOCUMENT_HEADERS,
@@ -1005,6 +1046,14 @@ def validate_request_payload(payload: dict, items: list[dict], image_uploaded: b
         }.items():
             if not required(item.get(field)):
                 errors.append(f"Item {idx}: {label} wajib diisi.")
+        if all(required(item.get(field)) for field in ("brand", "material_name", "part_number")):
+            # Validate raw components even if a caller provides a stored description.
+            description = submitted_material_description({k: item.get(k, "") for k in ("brand", "material_name", "part_number")})
+            stored = item.get("material_description_original", "")
+            if stored and stored != description:
+                errors.append(f"Item {idx}: Deskripsi tersimpan tidak sesuai dengan input material.")
+            for problem in material_description_errors(description):
+                errors.append(f"Item {idx}: {problem}")
     return errors
 
 
@@ -1201,6 +1250,37 @@ def clear_sheet_metadata_cache() -> None:
     get_worksheet_titles_cached.clear()
     get_worksheet.clear()
     get_headers_cached.clear()
+
+
+def ensure_operational_sheet_visibility() -> None:
+    """Hide known backend tabs without deleting data or changing unknown tabs."""
+    book = get_spreadsheet()
+    metadata = _google_retry(lambda: book.fetch_sheet_metadata(
+        params={"fields": "sheets(properties(sheetId,title,hidden))"}
+    ))
+    visible = set(VISIBLE_OPERATIONAL_SHEETS)
+    hidden = set(HIDDEN_SUPPORT_SHEETS)
+    properties = [sheet["properties"] for sheet in metadata.get("sheets", [])]
+    # Do not hide anything unless at least one operational tab exists.
+    if not any(prop.get("title") in visible for prop in properties):
+        return
+    requests = []
+    for prop in properties:
+        name = prop.get("title")
+        if name not in visible and name not in hidden:
+            continue
+        target = name in hidden
+        if bool(prop.get("hidden", False)) == target:
+            continue
+        requests.append({"updateSheetProperties": {
+            "properties": {"sheetId": prop["sheetId"], "hidden": target},
+            "fields": "hidden",
+        }})
+    # Unhide operational tabs before hiding support tabs so a visible tab always remains.
+    requests.sort(key=lambda req: req["updateSheetProperties"]["properties"]["hidden"])
+    if requests:
+        _google_retry(lambda: book.batch_update({"requests": requests}))
+        clear_sheet_metadata_cache()
 
 
 def worksheet_exists(sheet_name: str) -> bool:
@@ -1808,9 +1888,14 @@ REQUEST_COLUMNS = [
     "last_recommended_by",
     "last_action_level",
     "kode_material_sap",
-    "pic input sap",
-    "waktu input kode sap",
-    "status input sap",
+    "pic_input_sap",
+    "waktu_input_kode_sap",
+    "status_input_sap",
+    "inventory_classification",
+    "material_sub_category",
+    "material_code_prefix",
+    "material_code_sequence",
+    "previous_draft_sap_code",
 ]
 
 
@@ -1888,14 +1973,14 @@ class RequestService:
                     level = str(entry.get("level", "")).upper()
                     if level not in {"L1", "L3", "L4"}:
                         continue
-                    rec = _description_part(entry.get("recommended_material_name", ""))
+                    rec = _raw_description_part(entry.get("recommended_material_name", ""))
                     if rec:
                         key = (str(entry.get("request_id", "")).strip(),
                                str(entry.get("item_no", "")).strip())
                         approved_recs[key] = (rec, level, str(entry.get("approver_name", "")))
             for idx, row in df.iterrows():
                 orig = original_material_description(row)
-                current = _description_part(row.get("material_description_current", ""))
+                current = _raw_description_part(row.get("material_description_current", ""))
                 if not current:
                     legacy = approved_recs.get((str(row.get("request_id", "")).strip(),
                                                 str(row.get("item_no", "")).strip()))
@@ -1907,7 +1992,7 @@ class RequestService:
                 df.at[idx, "material_description_current"] = current
                 if canonical_status(row.get("status")) == STATUS_APPROVED_FINAL:
                     df.at[idx, "material_description_final"] = (
-                        _description_part(row.get("material_description_final")) or current)
+                        _raw_description_part(row.get("material_description_final")) or current)
         return df
 
     def get_request_headers_df(self, fresh: bool = False, items: pd.DataFrame | None = None) -> pd.DataFrame:
@@ -2035,6 +2120,9 @@ class RequestService:
         # Server-side validation: no request may be created without an uploaded image link.
         if not image_url or not valid_url(image_url):
             raise SheetsServiceError("Lampiran gambar wajib diupload sebelum permintaan dibuat.")
+        errors = validate_request_payload(payload, items, image_uploaded=True)
+        if errors:
+            raise SheetsServiceError("\n".join(errors))
         if not worksheet_exists(SHEET_REQUESTS):
             raise SheetsServiceError(
                 f'Worksheet "{SHEET_REQUESTS}" belum tersedia. Jalankan bootstrap schema terlebih dahulu.'
@@ -2074,7 +2162,7 @@ class RequestService:
         }
         rows = []
         for idx, item in enumerate(items, start=1):
-            original = original_material_description(item)
+            original = submitted_material_description(item)
             rows.append({
                 **base, "item_no": idx, **item,
                 "material_description_original": original,
@@ -2342,7 +2430,7 @@ SAP_REQUIRED_FIELDS = [
 _SAP_SETUP_LOCK = threading.Lock()
 
 
-def sap_ready_formula(headers: list[str], separator: str = ",") -> str:
+def sap_ready_formula(headers: list[str], separator: str = ",", *, enforce_length: bool = True, enforce_no_spaces: bool = True, require_code: bool = True, legacy_no_spaces: bool = False) -> str:
     """A single spill formula projects approved rows from the source of truth."""
     lookup = _header_lookup(headers)
     def col(field: str) -> str:
@@ -2368,6 +2456,18 @@ def sap_ready_formula(headers: list[str], separator: str = ",") -> str:
     missing = [fn("LEN", fn("TRIM", as_text(field))) + '=0' for field, _ in SAP_REQUIRED_FIELDS]
     invalid = fn("LEN", final) + '>40'
     bad_format = fn("IF", fn("REGEXMATCH", final, r'"^[^;]*[^;\s][^;]*;[^;]*[^;\s][^;]*;[^;]*[^;\s][^;]*$"'), '0', '1')
+    # RE2 whitespace set includes ordinary, control and Unicode whitespace.
+    # Python str.isspace()/re whitespace equivalents for RE2.
+    ws_chars = r"\s\x{000B}\x{001C}-\x{001F}\x{0085}\x{00A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}"
+    non_boundary = "[^;" + ws_chars + "]"
+    boundary_pattern = ("^[^;]*" + non_boundary + ";" + non_boundary
+                        + "([^;]*" + non_boundary + ")?;" + non_boundary + "[^;]*$")
+    if legacy_no_spaces:
+        no_space_format = fn("REGEXMATCH", final, r'"^[^;\s\x{000B}\x{001C}-\x{001F}\x{0085}\x{00A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}]+;[^;\s\x{000B}\x{001C}-\x{001F}\x{0085}\x{00A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}]+;[^;\s\x{000B}\x{001C}-\x{001F}\x{0085}\x{00A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}]+$"')
+    else:
+        no_space_format = fn("REGEXMATCH", final, '"' + boundary_pattern + '"')
+    if enforce_no_spaces:
+        bad_format = fn("IF", no_space_format, '0', '1')
     validation = fn("IF", '(' + '+'.join('(' + term + ')' for term in missing + [invalid, bad_format]) + ')>0', '"PERLU CEK"', '"LENGKAP (atribut tersedia)"')
     fields = [rid, as_text("area"), as_text("Kode Material SAP"), as_text("material_type"), final,
               blank, as_text("material_group"), as_text("uom"), as_text("site_code"),
@@ -2379,7 +2479,14 @@ def sap_ready_formula(headers: list[str], separator: str = ",") -> str:
     # Legacy labels approved/final approved are accepted as in canonical_status().
     status = fn("REGEXREPLACE", fn("UPPER", fn("TRIM", col("status"))), '"[^A-Z0-9]+"', '"_"')
     accepted = fn("REGEXMATCH", status, '"^(APPROVED_FINAL|FINAL_APPROVED|APPROVED)$"')
-    return '=' + fn("ARRAYFORMULA", fn("IFNA", fn("FILTER", fn("HSTACK", *fields), nonempty, accepted), '""'))
+    eligible = [nonempty, accepted]
+    if require_code:
+        eligible.append(fn("LEN", fn("TRIM", as_text("Kode Material SAP"))) + ">0")
+    if enforce_length:
+        eligible.extend([fn("LEN", final) + '>0', fn("LEN", final) + f'<={DESCRIPTION_MAX_LENGTH}'])
+    if enforce_no_spaces:
+        eligible.append(no_space_format)
+    return '=' + fn("ARRAYFORMULA", fn("IFNA", fn("FILTER", fn("HSTACK", *fields), *eligible), '""'))
 
 
 def ensure_sap_ready_sheet() -> None:
@@ -2407,10 +2514,25 @@ def ensure_sap_ready_sheet() -> None:
             if list(existing[0]) != SAP_TEMPLATE_HEADERS:
                 raise SheetsServiceError("Header SAP READY tidak sesuai; data lama tidak ditimpa. Periksa worksheet tersebut.")
             if len(existing) > 1 and any(existing[1]):
-                if str(existing[1][0]).replace(" ", "") not in {formula.replace(" ", ""), sap_ready_formula(headers, "," if separator == ";" else ";").replace(" ", "")}:
+                old_formula = str(existing[1][0]).replace(" ", "")
+                alternate = "," if separator == ";" else ";"
+                current_formulas = {sap_ready_formula(headers, sep).replace(" ", "") for sep in (separator, alternate)}
+                previous_formulas = {sap_ready_formula(headers, sep, enforce_length=length, enforce_no_spaces=no_spaces, require_code=False).replace(" ", "")
+                                     for sep in (separator, alternate) for length in (False, True) for no_spaces in (False, True)}
+                previous_formulas |= {sap_ready_formula(headers, sep, enforce_length=length, enforce_no_spaces=no_spaces, require_code=code, legacy_no_spaces=True).replace(" ", "")
+                                      for sep in (separator, alternate) for length in (False, True)
+                                      for no_spaces in (False, True) for code in (False, True)}
+                if old_formula not in current_formulas | previous_formulas:
                     raise SheetsServiceError("Formula SAP READY telah diubah; sistem tidak menimpa data manual. Periksa A2.")
                 if ws.row_count < source.row_count:
                     _google_retry(lambda: ws.resize(rows=source.row_count))
+                if old_formula not in current_formulas and old_formula in previous_formulas:
+                    # Upgrade only the original application-managed formula, not manual data.
+                    _google_retry(lambda: ws.update([[formula]], "A2", value_input_option="USER_ENTERED"))
+                    if _google_retry(lambda: ws.acell("A2")).value == "#ERROR!":
+                        alt = sap_ready_formula(headers, alternate)
+                        _google_retry(lambda: ws.update([[alt]], "A2", value_input_option="USER_ENTERED"))
+                    clear_data_cache(SHEET_SAP_READY)
                 cell = _google_retry(lambda: ws.acell("A2")).value
                 if cell in {"#ERROR!", "#REF!", "#NAME?", "#VALUE!", "#N/A"}:
                     raise SheetsServiceError(f"SAP READY belum berfungsi: {cell}. Periksa A2.")
@@ -2434,6 +2556,507 @@ def ensure_sap_ready_sheet() -> None:
             raise SheetsServiceError(f"Formula SAP READY belum berhasil: {cell}. Periksa A2 sebelum finalisasi.")
         clear_data_cache(SHEET_SAP_READY)
 
+
+# Source: 00 TEMPLATE PENDAFTARAN NAMA MATERIAL.xlsx (mtl grup, kategori, no urut, TEMPLATE C).
+# Candidate codes in TEMPLATE AI are not proof of issue and are not treated as issued codes.
+CODE_MASTER_HEADERS = ["record_type", "material_group", "sub_category", "classification", "prefix", "last_number"]
+CODE_GROUP_SEED = {'12-100': ['BBM', ''],
+ '12-200': ['PELUMAS', ''],
+ '12-300': ['GREASE', 'C-003-'],
+ '12-400': ['COALANT', ''],
+ '17-400': ['PERALATAN', ''],
+ '21-100': ['KONSTRUKSI GEDUNG', ''],
+ '21-200': ['KONSTRUKSI SIPIL', ''],
+ '21-300': ['INST ELEKT & MEKANIK', ''],
+ '21-400': ['PELAKSANA SPESIALIS', ''],
+ '21-500': ['KETERAMPILAN', ''],
+ '21-600': ['KONSTRU TERINTEGRASI', ''],
+ '21-700': ['NON KONSTRUKSI', ''],
+ '21-800': ['REKAYASA INDUST MEK', ''],
+ '22-100': ['MAINTENANCE MEKANIK', ''],
+ '22-200': ['MAINTENANCE ELEKTRIK', ''],
+ '22-300': ['MAINTENANCE SIPIL', ''],
+ '23-100': ['JASA TEK INFORMASI', ''],
+ '23-200': ['KOMUNIKASI MULTIMEDI', ''],
+ '23-300': ['TELEKOMUNIKASI', ''],
+ '23-400': ['NAV N INDERAAN JAUH', ''],
+ '23-500': ['KONTROL N INSTRUMENT', ''],
+ '24-100': ['JASA KONSUL KONSTRUK', ''],
+ '24-101': ['PERENCANA KONSTRUKSI', ''],
+ '24-102': ['PENGAWASAN KONSTRUKS', ''],
+ '24-103': ['KONSULTANS SPESIALIS', ''],
+ '24-200': ['KONSULTANS NON KONST', ''],
+ '24-201': ['BIDANG PERINDUSTRIAN', ''],
+ '24-202': ['BIDANG PEMBANGKITAN', ''],
+ '24-203': ['JASA SURVEY', ''],
+ '24-204': ['PERENCANAAN UMUM', ''],
+ '24-205': ['STUDI KELAYAKAN', ''],
+ '24-206': ['PERENCANAAN TEKNIS', ''],
+ '24-207': ['PENELITIAN', ''],
+ '24-208': ['PENGAWASAN', ''],
+ '24-209': ['MANAJEMEN', ''],
+ '24-210': ['LINGKUNGAN', ''],
+ '24-211': ['TEKNOLOGI INFORMASI', ''],
+ '25-100': ['TERKAIT BEBAS TANAH', ''],
+ '25-101': ['PENILAI (APPRAISAL)', ''],
+ '25-102': ['NOTARIS & PPAT', ''],
+ '25-200': ['JASA AKTUARIS', ''],
+ '25-300': ['AKUNTAN PUBLIK', ''],
+ '25-400': ['JASA PENGACARA', ''],
+ '25-500': ['JASA ASURANSI', ''],
+ '25-600': ['AKOMODASI & ADMIN', ''],
+ '25-601': ['EKSPEDISI', ''],
+ '25-602': ['RENTAL KENDARAAN', ''],
+ '25-603': ['TRAVEL', ''],
+ '25-604': ['ADMINISTRASI', ''],
+ '25-700': ['HUMAS & PERIKLANAN', ''],
+ '25-701': ['EVENT', ''],
+ '25-702': ['PROMOSI & PUBLIKASI', ''],
+ '25-800': ['JASA KEPELABUHANAN', ''],
+ '25-900': ['TK OUTSOURCING', ''],
+ '28-100': ['ATK', ''],
+ '28-200': ['Supplies', ''],
+ '28-300': ['Medic', ''],
+ '28-400': ['Merchandise', ''],
+ '28-500': ['Equipment', ''],
+ '28-600': ['Chemical', 'C-005-'],
+ '28-700': ['Sipil', 'G-003-'],
+ '28-800': ['IT', ''],
+ '28-900': ['Tools', 'E-017-'],
+ '28-999': ['Others', ''],
+ '98-100': ['Fuel', 'C-001-'],
+ '98-101': ['Oil', 'C-002-'],
+ '98-102': ['Grease', 'C-003-'],
+ '98-103': ['Paint', 'C-004-'],
+ '98-104': ['Chemical', 'C-005-'],
+ '99-100': ['Wirerope', 'A-001-'],
+ '99-101': ['Tyre', 'A-002-'],
+ '99-102': ['Bolt, Nut, Washer, Klem', 'A-003-'],
+ '99-103': ['Gasket, Seal, Packing', 'A-004-'],
+ '99-104': ['Fabrication,Repair,Calibration', 'A-005-'],
+ '99-105': ['Gear Box,Sprocket,Coupling,Spie', 'A-006-'],
+ '99-106': ['Hose,Pipe', 'A-007-'],
+ '99-107': ['Pump, Compressor', 'A-008-'],
+ '99-108': ['Radiator', 'A-009-'],
+ '99-109': ['Valve', 'A-010-'],
+ '99-110': ['Brake', 'A-011-'],
+ '99-111': ['Bearing,Roller', 'A-012-'],
+ '99-112': ['Belt,Chain', 'A-013-'],
+ '99-113': ['Pad,Rubber', 'A-014-'],
+ '99-114': ['Overhaul Engine', 'A-015-'],
+ '99-115': ['Spring', 'A-016-'],
+ '99-116': ['Tools', 'E-017-'],
+ '99-117': ['Pulley, Shaft, Transmisi; Bushing', 'A-018-'],
+ '99-118': ['Twitslock,Pin', 'A-019-'],
+ '99-119': ['Spreader', 'I-020-'],
+ '99-120': ['Card,Drive,PLC', 'B-001-'],
+ '99-121': ['Capasitor,IGBT,Resistor', 'B-002-'],
+ '99-122': ['Relay, Contactor, Timer', 'B-003-'],
+ '99-123': ['Generator,Motor', 'B-004-'],
+ '99-124': ['Signaling Devices/ Lamp , Beacon , Horn', 'B-005-'],
+ '99-125': ['Cable', 'B-006-'],
+ '99-126': ['Inductor, Reactor', 'B-007-'],
+ '99-127': ['Measuring/Testing Equipment', 'B-008-'],
+ '99-128': ['Circuit Breaker, MCB , Fuse, Protection Device', 'B-009-'],
+ '99-129': ['Power Supply', 'B-010-'],
+ '99-130': ['Sensor,Switch,Button,Joystick', 'B-011-'],
+ '99-131': ['Transformer, Air Conditioner', 'B-012-'],
+ '99-132': ['Modulator, Charger, Monitor, Camera', 'B-013-'],
+ '99-133': ['Power Line, Busbar, Antenna', 'B-014-'],
+ '99-134': ['Battery', 'B-015-'],
+ '99-135': ['Brush', 'B-016-'],
+ '99-136': ['Tools', 'E-017-'],
+ '99-137': ['Rewinding,Repair,Fabrikasi', 'B-018-'],
+ '99-138': ['Fuel Filter', 'D-001-'],
+ '99-139': ['Water Filter', 'D-002-'],
+ '99-140': ['Air Filter', 'D-003-'],
+ '99-141': ['Oil Filter', 'D-004-'],
+ '99-142': ['Spreader', 'I-020-'],
+ '99-143': ['RTG', ''],
+ '99-144': ['Navigasi', ''],
+ '99-145': ['Komunikasi', ''],
+ '99-146': ['Hopper', '']}
+CODE_CLASS_SEED = {'Spare Part': 'A',
+ 'Consumable Part': 'B',
+ 'Consumable Goods': 'C',
+ 'Tools': 'D',
+ 'SERVICE': 'E',
+ 'UNIT': 'F',
+ 'ASET': 'G'}
+CODE_SEQUENCE_SEED = {'AA-001-': 2047,
+ 'AA-002-': 263,
+ 'AA-003-': 10133,
+ 'AA-004-': 7928,
+ 'AA-005-': 5623,
+ 'AA-006-': 1101,
+ 'AA-007-': 8701,
+ 'AA-008-': 1546,
+ 'AA-009-': 236,
+ 'AA-010-': 1557,
+ 'AA-011-': 1263,
+ 'AA-012-': 3368,
+ 'AA-013-': 1301,
+ 'AA-014-': 1892,
+ 'AA-015-': 6316,
+ 'AA-016-': 1147,
+ 'AA-017-': 163,
+ 'AA-018-': 1894,
+ 'AA-019-': 730,
+ 'AA-020-': 13,
+ 'AA-021-': 13,
+ 'AB-001-': 1290,
+ 'AB-002-': 900,
+ 'AB-003-': 2570,
+ 'AB-004-': 997,
+ 'AB-005-': 2566,
+ 'AB-006-': 2132,
+ 'AB-007-': 1588,
+ 'AB-008-': 193,
+ 'AB-009-': 1523,
+ 'AB-010-': 379,
+ 'AB-011-': 3354,
+ 'AB-012-': 318,
+ 'AB-013-': 815,
+ 'AB-014-': 539,
+ 'AB-015-': 585,
+ 'AB-016-': 243,
+ 'AB-017-': 16,
+ 'AB-018-': 656,
+ 'AB-019-': 288,
+ 'AB-020-': 33,
+ 'AB-021-': 11,
+ 'AB-022-': 259,
+ 'AB-023-': 5,
+ 'AB-024-': 46,
+ 'AC-002-': 12,
+ 'AC-003-': 16,
+ 'AC-004-': 23,
+ 'AC-005-': 48,
+ 'AD-001-': 137,
+ 'AD-002-': 6,
+ 'AD-003-': 82,
+ 'AD-004-': 85,
+ 'AE-017-': 439,
+ 'AF-003-': 2,
+ 'AF-004-': 1,
+ 'AF-005-': 1,
+ 'AF-006-': 3,
+ 'AF-007-': 1,
+ 'AF-009-': 42,
+ 'AF-011-': 2,
+ 'AF-012-': 2,
+ 'AG-002-': 1,
+ 'AG-004-': 38,
+ 'AH-001-': 53,
+ 'AH-002-': 28,
+ 'AH-003-': 8,
+ 'AH-004-': 180,
+ 'AH-005-': 12,
+ 'AI-020-': 25,
+ 'AJ-001-': 1,
+ 'BA-001-': 195,
+ 'BA-002-': 1313,
+ 'BA-003-': 50,
+ 'BA-004-': 8,
+ 'BA-005-': 10,
+ 'BA-007-': 4,
+ 'BA-009-': 1,
+ 'BA-013-': 8,
+ 'BA-017-': 6,
+ 'BA-021-': 56,
+ 'BB-001-': 8,
+ 'BB-002-': 9,
+ 'BB-003-': 8,
+ 'BB-004-': 2,
+ 'BB-005-': 5,
+ 'BB-006-': 7,
+ 'BB-008-': 1,
+ 'BB-009-': 38,
+ 'BB-010-': 16,
+ 'BB-011-': 93,
+ 'BB-013-': 6,
+ 'BB-014-': 5,
+ 'BB-015-': 67,
+ 'BB-016-': 15,
+ 'BB-021-': 1,
+ 'BB-022-': 32,
+ 'BB-025-': 31,
+ 'BC-001-': 1,
+ 'BC-002-': 12,
+ 'BC-003-': 3,
+ 'BC-004-': 11,
+ 'BC-005-': 16,
+ 'BD-001-': 1068,
+ 'BD-002-': 138,
+ 'BD-003-': 981,
+ 'BD-004-': 2392,
+ 'BE-017-': 26,
+ 'BF-002-': 1,
+ 'BF-009-': 1,
+ 'BF-011-': 3,
+ 'BH-004-': 38,
+ 'BH-005-': 52,
+ 'BT-001-': 1,
+ 'BT-002-': 2,
+ 'BT-003-': 3,
+ 'BT-004-': 4,
+ 'BT-005-': 5,
+ 'BT-006-': 6,
+ 'BT-007-': 7,
+ 'BT-008-': 8,
+ 'BT-009-': 9,
+ 'CA-002-': 10,
+ 'CA-003-': 3,
+ 'CA-004-': 8,
+ 'CA-005-': 73,
+ 'CA-008-': 1,
+ 'CA-013-': 1,
+ 'CA-017-': 4,
+ 'CB-005-': 1,
+ 'CB-006-': 15,
+ 'CB-012-': 1,
+ 'CB-015-': 2,
+ 'CB-017-': 5,
+ 'CC-001-': 7,
+ 'CC-002-': 576,
+ 'CC-003-': 208,
+ 'CC-004-': 389,
+ 'CC-005-': 518,
+ 'CD-002-': 1,
+ 'CD-003-': 8,
+ 'CE-017-': 21,
+ 'CF-001-': 7,
+ 'CF-003-': 3,
+ 'CF-007-': 1,
+ 'CF-009-': 4,
+ 'CF-010-': 5,
+ 'CF-011-': 11,
+ 'CF-012-': 98,
+ 'CF-014-': 1,
+ 'CG-006-': 1,
+ 'CH-004-': 94,
+ 'DA-002-': 1,
+ 'DA-003-': 8,
+ 'DA-004-': 2,
+ 'DA-005-': 6,
+ 'DA-008-': 3,
+ 'DA-010-': 1,
+ 'DA-017-': 787,
+ 'DA-019-': 1,
+ 'DB-002-': 2,
+ 'DB-005-': 10,
+ 'DB-006-': 4,
+ 'DB-013-': 1,
+ 'DB-014-': 2,
+ 'DB-017-': 117,
+ 'DB-019-': 1,
+ 'DC-004-': 2,
+ 'DC-005-': 2,
+ 'DD-001-': 13,
+ 'DD-002-': 7,
+ 'DD-003-': 10,
+ 'DD-004-': 9,
+ 'DE-002-': 1,
+ 'DE-017-': 4588,
+ 'DF-008-': 20,
+ 'DF-009-': 25,
+ 'DF-011-': 1,
+ 'DF-013-': 25,
+ 'DT-003-': 25,
+ 'EA-017-': 3,
+ 'EE-017-': 26,
+ 'EF-013-': 33,
+ 'EG-000-': 995,
+ 'EG-001-': 17,
+ 'EG-002-': 12,
+ 'EG-003-': 13,
+ 'EG-004-': 14861,
+ 'EG-005-': 43,
+ 'EG-006-': 13,
+ 'EG-007-': 1049,
+ 'EG-021-': 45,
+ 'FA-015-': 1,
+ 'FA-021-': 46,
+ 'FB-001-': 47,
+ 'FB-004-': 6,
+ 'FB-005-': 4,
+ 'FB-012-': 1,
+ 'FB-013-': 2,
+ 'FB-019-': 48,
+ 'FB-020-': 49,
+ 'FE-013-': 50,
+ 'FE-017-': 23,
+ 'FF-002-': 24,
+ 'FF-003-': 28,
+ 'FF-004-': 18,
+ 'FF-006-': 5,
+ 'FF-007-': 27,
+ 'FF-011-': 32,
+ 'FH-004-': 36,
+ 'FI-020-': 10,
+ 'FI-021-': 6,
+ 'FT-001-': 17,
+ 'FT-003-': 68,
+ 'GF-009-': 1,
+ 'GJ-001-': 15}
+@st.cache_resource(show_spinner=False)
+def _shared_material_code_lock():
+    # Streamlit re-executes the script for each session; a cached resource is
+    # shared across all sessions in the same worker process.
+    return threading.RLock()
+
+_MATERIAL_CODE_LOCK = _shared_material_code_lock()
+
+def material_group_key(value: Any) -> str:
+    match = re.match(r"^\s*(\d{2}-\d{3})(?:\s|$)", str(value or ""))
+    return match.group(1) if match else ""
+
+def code_master_seed_rows() -> list[list[Any]]:
+    return ([CODE_MASTER_HEADERS] + [["GROUP", g, name, "", suffix, ""] for g, (name, suffix) in CODE_GROUP_SEED.items()]
+            + [["CLASS", "", "", name, letter, ""] for name, letter in CODE_CLASS_SEED.items()]
+            + [["PREFIX", "", "", "", prefix, number] for prefix, number in CODE_SEQUENCE_SEED.items()])
+
+def ensure_material_code_master() -> None:
+    # Seed once, never reset a live counter or overwrite user-maintained references.
+    with _MATERIAL_CODE_LOCK:
+        book = get_spreadsheet()
+        try:
+            ws = _google_retry(lambda: book.worksheet(SHEET_CODE_MASTER))
+        except gspread.WorksheetNotFound:
+            try:
+                ws = book.add_worksheet(title=SHEET_CODE_MASTER, rows=1000, cols=len(CODE_MASTER_HEADERS))
+            except Exception:
+                ws = _google_retry(lambda: book.worksheet(SHEET_CODE_MASTER))
+            clear_sheet_metadata_cache()
+        values = _google_retry(lambda: ws.get_all_values())
+        if not values or (values == [CODE_MASTER_HEADERS]):
+            rows = code_master_seed_rows()
+            if ws.row_count < len(rows) or ws.col_count < len(CODE_MASTER_HEADERS):
+                _google_retry(lambda: ws.resize(rows=max(ws.row_count, len(rows)), cols=max(ws.col_count, len(CODE_MASTER_HEADERS))))
+            _google_retry(lambda: ws.update(rows, "A1", value_input_option="RAW"))
+            clear_data_cache(SHEET_CODE_MASTER)
+            clear_header_cache()
+        elif values[0] != CODE_MASTER_HEADERS:
+            raise SheetsServiceError("Header Master Kode Material berbeda. Data yang ada tidak ditimpa.")
+
+def parse_code_master(values: list[list[Any]]) -> tuple[dict, dict, dict]:
+    if not values or values[0] != CODE_MASTER_HEADERS:
+        raise ValueError("Master Kode Material belum siap atau header tidak sesuai.")
+    groups, classes, counters = {}, {}, {}
+    for row_no, raw in enumerate(values[1:], 2):
+        row = list(raw) + [""] * max(0, 6-len(raw))
+        kind, group, sub, classification, prefix, last = [str(v).strip() for v in row[:6]]
+        if not kind:
+            continue
+        if kind == "GROUP":
+            if group in groups: raise ValueError(f"Material Group ganda di master: {group}")
+            groups[group] = (sub, prefix)
+        elif kind == "CLASS":
+            if classification in classes: raise ValueError(f"Classification ganda: {classification}")
+            if not re.fullmatch(r"[A-Z]", prefix): raise ValueError(f"Kode Classification tidak valid: {classification}")
+            classes[classification] = prefix
+        elif kind == "PREFIX":
+            if prefix in counters: raise ValueError(f"Prefix ganda di master: {prefix}")
+            if not re.fullmatch(r"[A-Z]{2}-[0-9]{3}-", prefix) or not last.isdigit():
+                raise ValueError(f"Prefix/last_number tidak valid di baris {row_no}.")
+            counters[prefix] = (int(last), row_no)
+    return groups, classes, counters
+
+def resolve_material_prefix(group: Any, classification: str, master: tuple) -> tuple[str, str]:
+    groups, classes, counters = master
+    key = material_group_key(group)
+    sub, suffix = groups.get(key, ("", ""))
+    if not re.fullmatch(r"[A-Z]-[0-9]{3}-", suffix):
+        raise ValueError(f"Material Group {key or group} belum memiliki mapping Sub Category yang valid. Hubungi PIC untuk melengkapi Master Kode Material.")
+    if classification not in classes:
+        raise ValueError("Pilih Inventory Classification yang valid.")
+    prefix = classes[classification] + suffix
+    if prefix not in counters:
+        raise ValueError(f"Prefix {prefix} belum memiliki nomor awal terverifikasi. PIC perlu menambahkan baris PREFIX dan last_number yang sesuai master SAP.")
+    return sub, prefix
+
+def material_next_number(prefix: str, master: tuple, existing_codes: Iterable[Any]) -> int:
+    last = max(master[2][prefix][0], CODE_SEQUENCE_SEED.get(prefix, 0))
+    for value in existing_codes:
+        code = str(value or "").strip().upper()
+        if code.startswith(prefix) and code[len(prefix):].isdigit():
+            last = max(last, int(code[len(prefix):]))
+    if last >= 99999:
+        raise ValueError(f"Nomor urut 5 digit untuk {prefix} sudah habis. Hubungi admin.")
+    return last + 1
+
+def read_material_code_master() -> tuple:
+    ensure_material_code_master()
+    return parse_code_master(_google_retry(lambda: get_worksheet(SHEET_CODE_MASTER).get_all_values()))
+
+def _cell_update(sheet_id: int, row_no: int, column_no: int, value: Any) -> dict:
+    # Sheets API row/column indexes are zero-based; use typed RAW values.
+    raw = {"numberValue": value} if isinstance(value, int) else {"stringValue": str(value or "")}
+    return {"updateCells": {"start": {"sheetId": sheet_id, "rowIndex": row_no-1, "columnIndex": column_no-1},
+                            "rows": [{"values": [{"userEnteredValue": raw}]}], "fields": "userEnteredValue"}}
+
+def commit_material_final(request_id: str, item_no: Any, user: dict, classification: str, updates: dict, history: dict) -> str:
+    # Caller holds the process-wide lock. Request, sequence and approval event
+    # commit in ONE Google Sheets batch (all-or-nothing). Do not retry an ambiguous append.
+    book = get_spreadsheet()
+    source = _google_retry(lambda: book.worksheet(SHEET_REQUESTS))
+    seq_ws = _google_retry(lambda: book.worksheet(SHEET_CODE_MASTER))
+    history_ws = _google_retry(lambda: book.worksheet(SHEET_APPROVALS))
+    values = _google_retry(lambda: source.get_all_values())
+    lookup = _header_lookup(values[0])
+    def cell(row, name):
+        i = lookup[normalize_header(name)] - 1
+        return row[i] if i < len(row) else ""
+    matches = [(n, row) for n, row in enumerate(values[1:], 2)
+               if str(cell(row, "request_id")).strip() == str(request_id).strip()
+               and str(cell(row, "item_no")).strip() == str(item_no).strip()]
+    if len(matches) != 1:
+        raise SheetsServiceError("Request dan item harus unik sebelum final approval.")
+    row_no, row = matches[0]
+    if canonical_status(cell(row, "status")) != STATUS_PENDING_L4:
+        raise ValueError("Item sudah berubah status. Refresh sebelum menyetujui.")
+    master = parse_code_master(_google_retry(lambda: seq_ws.get_all_values()))
+    sub, prefix = resolve_material_prefix(cell(row, "material_group"), classification, master)
+    number = material_next_number(prefix, master, (cell(r, "Kode Material SAP") for r in values[1:]))
+    code = f"{prefix}{number:05d}"
+    old_code = str(cell(row, "Kode Material SAP")).strip()
+    updates.update({"Kode Material SAP": code, "inventory_classification": classification,
+                    "material_sub_category": sub, "material_code_prefix": prefix, "material_code_sequence": number,
+                    "PIC Input SAP": "AUTO / " + str(user.get("username", "")),
+                    "Waktu Input Kode SAP": iso_now(), "Status Input SAP": "Belum Diinput"})
+    if old_code:
+        updates["previous_draft_sap_code"] = old_code
+    requests = [_cell_update(source.id, row_no, lookup[normalize_header(k)], v) for k,v in updates.items()]
+    requests.append(_cell_update(seq_ws.id, master[2][prefix][1], 6, number))
+    history_headers = _google_retry(lambda: history_ws.row_values(1))
+    normalized = {normalize_header(k): v for k,v in history.items()}
+    requests.append({"appendCells": {"sheetId": history_ws.id,
+                       "rows": [{"values": [{"userEnteredValue": {"stringValue": str(normalized.get(normalize_header(h), ""))}} for h in history_headers]}],
+                       "fields": "userEnteredValue"}})
+    try:
+        book.batch_update({"requests": requests})
+    except Exception as exc:
+        # A timeout can occur after successful commit; read the authoritative item
+        # rather than blindly resubmitting an append or allocating another number.
+        try:
+            check = _google_retry(lambda: source.row_values(row_no))
+            if canonical_status(cell(check, "status")) != STATUS_APPROVED_FINAL or cell(check, "Kode Material SAP") != code:
+                raise SheetsServiceError("Final approval belum terkonfirmasi. Refresh data sebelum mencoba kembali.") from exc
+        except Exception as verify_exc:
+            raise SheetsServiceError("Final approval belum terkonfirmasi. Refresh dan periksa status item sebelum mencoba kembali.") from verify_exc
+    finally:
+        for name in (SHEET_REQUESTS, SHEET_APPROVALS, SHEET_CODE_MASTER, SHEET_SAP_READY):
+            clear_data_cache(name)
+    return code
+
+def _serialize_material_action(method):
+    # One Streamlit server process: serialize L3/L4 approval and rejection.
+    from functools import wraps
+    @wraps(method)
+    def locked(*args, **kwargs):
+        with _MATERIAL_CODE_LOCK:
+            return method(*args, **kwargs)
+    return locked
 
 class ApprovalService:
     def __init__(self, request_service: RequestService | None = None) -> None:
@@ -2577,37 +3200,7 @@ class ApprovalService:
             )
         return item, role, expected, resolved_item_no
 
-    def save_sap_code(self, request_id: str, item_no: Any, user: dict[str, Any], code: str) -> None:
-        """Persist a draft SAP code for exactly one L3 item, with audit provenance."""
-        item, role, _, resolved_no = self._authorize_item_action(request_id, item_no, user)
-        if role != ROLE_L3:
-            raise PermissionError("Hanya PIC Persediaan (L3) dapat mengisi Kode Material SAP.")
-        code = str(code or "").strip()
-        if not code:
-            raise ValueError("Kode Material SAP harus dilengkapi.")
-        if len(code) > 80 or any(ch in code for ch in "\r\n\t") or code[0] in "=+@":
-            raise ValueError("Kode Material SAP tidak valid (maksimal 80 karakter, tanpa baris baru atau awalan formula).")
-        # Preserve the original timestamp if no change was made.
-        old_code = str(item.get("kode_material_sap", "") or "").strip()
-        if old_code == code:
-            return
-        ensure_sheet_columns(SHEET_REQUESTS, REQUEST_HEADERS)
-        changed = update_row_by_keys(
-            SHEET_REQUESTS,
-            {"request_id": request_id, "item_no": resolved_no},
-            {
-                "Kode Material SAP": code,
-                "PIC Input SAP": str(user.get("username", "")),
-                "Waktu Input Kode SAP": iso_now(),
-                "Status Input SAP": "Belum Diinput",
-            },
-            value_input_option="RAW",  # Preserve leading zeros and long SAP identifiers.
-        )
-        if changed != 1:
-            raise SheetsServiceError("Penyimpanan kode SAP harus tepat satu item. Periksa ID Request dan Nomor Item.")
-        log_event(str(user.get("username", "")), role, "SAVE_SAP_CODE", request_id,
-                  f"Item #{resolved_no}: kode SAP dicatat oleh PIC Persediaan.")
-
+    @_serialize_material_action
     def approve(
         self,
         request_id: str,
@@ -2615,17 +3208,22 @@ class ApprovalService:
         note: str = "",
         item_no: Any | None = None,
         recommended_material_name: str = "",
-        sap_material_code: str = "",
+        inventory_classification: str = "",
     ) -> str:
         item, role, current_status, resolved_item_no = self._authorize_item_action(request_id, item_no, user)
-        if role == ROLE_L3:
-            code = str(sap_material_code or item.get("kode_material_sap", "") or "").strip()
-            if not code:
-                raise ValueError("Kode Material SAP harus dilengkapi sebelum Setujui & lanjutkan.")
+        classification = str(inventory_classification or item.get("inventory_classification", "") or "").strip()
+        sub, prefix = "", ""
+        if role in {ROLE_L3, ROLE_L4}:
+            ensure_sheet_columns(SHEET_REQUESTS, REQUEST_HEADERS)
+            sub, prefix = resolve_material_prefix(item.get("material_group"), classification, read_material_code_master())
         next_status = NEXT_STATUS[current_status]
         timestamp = iso_now()
         current_description = latest_material_description(item)
-        recommendation = _description_part(recommended_material_name)
+        recommendation = str(recommended_material_name or "")
+        if role in {ROLE_L1, ROLE_L3, ROLE_L4} and recommendation:
+            problems = material_description_errors(recommendation)
+            if problems:
+                raise ValueError(" ".join(problems))
 
         # L1/L3 may recommend; L4 may make the final correction. L2 is read-only.
         if role in {ROLE_L1, ROLE_L3, ROLE_L4}:
@@ -2645,14 +3243,10 @@ class ApprovalService:
             # Prepare the derived sheet before finalization; no duplicated manual rows.
             ensure_sap_ready_sheet()
 
-        if role == ROLE_L3:
-            self.save_sap_code(request_id, resolved_item_no, user, code)
         if not worksheet_exists(SHEET_APPROVALS):
             raise SheetsServiceError(f'Worksheet "{SHEET_APPROVALS}" belum tersedia.')
         ensure_sheet_columns(SHEET_APPROVALS, APPROVAL_HEADERS)
-        append_dict(
-            SHEET_APPROVALS,
-            {
+        approval_record = {
                 "request_id": request_id,
                 "item_no": resolved_item_no,
                 "level": ROLE_LEVEL[role],
@@ -2669,9 +3263,7 @@ class ApprovalService:
                 "timestamp": timestamp,
                 "from_status": current_status,
                 "to_status": next_status,
-            },
-            value_input_option="RAW",
-        )
+        }
 
         updates: dict[str, Any] = {
             "status": next_status,
@@ -2680,20 +3272,24 @@ class ApprovalService:
             "last_action_level": ROLE_LEVEL[role],
             "material_description_current": updated_description,
         }
+        if role == ROLE_L3:
+            updates.update({"inventory_classification": classification, "material_sub_category": sub,
+                            "material_code_prefix": prefix})
         if recommendation:
             updates["last_recommended_level"] = ROLE_LEVEL[role]
             updates["last_recommended_by"] = str(user.get("nama", ""))
         if next_status == STATUS_APPROVED_FINAL:
             updates["final_approved_at"] = timestamp
             updates["material_description_final"] = updated_description
-        changed = update_row_by_keys(
-            SHEET_REQUESTS,
-            {"request_id": request_id, "item_no": resolved_item_no},
-            updates,
-            value_input_option="RAW",
-        )
-        if changed != 1:
-            raise SheetsServiceError("Item tidak ditemukan saat memperbarui status.")
+        if next_status == STATUS_APPROVED_FINAL:
+            generated_code = commit_material_final(request_id, resolved_item_no, user, classification, updates, approval_record)
+        else:
+            append_dict(SHEET_APPROVALS, approval_record, value_input_option="RAW")
+            changed = update_row_by_keys(SHEET_REQUESTS, {"request_id": request_id, "item_no": resolved_item_no},
+                                         updates, value_input_option="RAW")
+            if changed != 1:
+                raise SheetsServiceError("Item tidak ditemukan saat memperbarui status.")
+            generated_code = ""
 
         # Dokumen Keputusan per Item akan diterbitkan ketika pengguna membuka
         # menu Dokumen Approval. Record QR disimpan menurut scope request/item,
@@ -2707,10 +3303,11 @@ class ApprovalService:
             request_id,
             f"Item #{resolved_item_no} disetujui {ROLE_TITLES[role]} ({ROLE_LEVEL[role]}). "
             f"Status {current_status} -> {next_status}. Deskripsi terkini: {updated_description}. "
-            f"Rekomendasi baru: {recommendation or '-'}.",
+            f"Rekomendasi baru: {recommendation or '-'}. Kode otomatis: {generated_code or '-'}.",
         )
         return next_status
 
+    @_serialize_material_action
     def reject(
         self,
         request_id: str,
@@ -4263,7 +4860,7 @@ def _ui_material_comparison(original: str, current: str, final: str) -> str:
 
 def _ui_material_preview(description: str, errors: list[str]) -> None:
     if errors:
-        detail = 'Perlu diperbaiki pada proses review PIC Area (L1).'
+        detail = 'Perbaiki deskripsi sebelum mengirim permintaan. Maksimal 40 karakter termasuk spasi. Jangan beri spasi sebelum atau sesudah titik koma (;).'
         cls = 'ux-preview-warning'
         note = ' | '.join(errors)
     else:
@@ -4620,11 +5217,13 @@ def render_request_detail(detail, history: pd.DataFrame, *, show_title: bool = T
     }.get(c, c) for c in item_df.columns]
     render_readonly_table(item_df, "Belum ada item material.")
 
-    if "kode_material_sap" in items.columns and items["kode_material_sap"].fillna("").astype(str).str.strip().any():
-        section_heading("Tracking Kode Material SAP")
-        sap_view = items[["item_no", "kode_material_sap", "pic_input_sap", "waktu_input_kode_sap", "status_input_sap"]].copy()
-        sap_view.columns = ["No Item", "Kode Material SAP", "PIC Persediaan", "Waktu Input", "Status Input SAP"]
-        render_readonly_table(sap_view, "Belum ada kode SAP.")
+    final_items = items[items["status"].map(canonical_status) == STATUS_APPROVED_FINAL].copy()
+    if not final_items.empty:
+        section_heading("Hasil Permintaan: Kode Material SAP", "Kode diterbitkan setelah persetujuan final setiap item. Belum berarti sudah terdaftar di SAP.")
+        sap_view = final_items[["item_no", "kode_material_sap", "material_description_final", "inventory_classification", "waktu_input_kode_sap", "status_input_sap"]].copy()
+        sap_view.columns = ["No Item", "Kode Material SAP", "Deskripsi Final", "Classification", "Waktu Terbit", "Status Input SAP"]
+        sap_view["Kode Material SAP"] = sap_view["Kode Material SAP"].fillna("").replace("", "Belum tersedia (historis)")
+        render_readonly_table(sap_view)
     section_heading("Deskripsi Material dan Riwayat Koreksi", "Original tetap tersimpan; L4 dapat mengoreksi atau mengesahkan rekomendasi terakhir")
     for _, item in items.iterrows():
         no = _description_part(item.get("item_no"))
@@ -5216,6 +5815,7 @@ def render_request_form_page(user: dict, request_service: RequestService, approv
                 st.rerun()
 
         items: list[dict] = []
+        invalid_descriptions = False
         for idx in range(1, st.session_state["request_item_count"] + 1):
             with st.expander(f"Item Material #{idx}", expanded=True):
                 st.markdown('<span class="bima-material-item-marker"></span>', unsafe_allow_html=True)
@@ -5228,20 +5828,23 @@ def render_request_form_page(user: dict, request_service: RequestService, approv
                     material_name = st.text_input(
                         "Nama Barang *",
                         key=f"req_material_name_{idx}",
-                        placeholder="Contoh: BEARING BALL",
-                        help="Masukkan nama barang saja. Brand dan Part Number digabung otomatis pada pratinjau deskripsi material.",
+                        placeholder="Contoh: BALL BEARING",
+                        max_chars=DESCRIPTION_MAX_LENGTH,
+                        help="Gabungan Brand, Nama Barang, dan Part Number maksimal 40 karakter termasuk titik koma. Tidak boleh ada spasi sebelum atau sesudah titik koma (;). Spasi di dalam nama diperbolehkan.",
                     )
                 with r1[1]:
                     brand = st.text_input(
                         "Merk / Brand *",
                         key=f"req_brand_{idx}",
                         placeholder="Contoh: SKF, Schneider, CAT",
+                        max_chars=DESCRIPTION_MAX_LENGTH,
                     )
                 with r1[2]:
                     part_number = st.text_input(
                         "Part Number *",
                         key=f"req_part_number_{idx}",
                         placeholder="Contoh: 6205-2RS-C3",
+                        max_chars=DESCRIPTION_MAX_LENGTH,
                     )
 
                 r2 = st.columns(3, gap="small")
@@ -5270,17 +5873,17 @@ def render_request_form_page(user: dict, request_service: RequestService, approv
                         key=f"req_uom_{idx}",
                     )
 
-            preview = original_material_description({"brand": brand, "material_name": material_name, "part_number": part_number})
-            if all((brand.strip(), material_name.strip(), part_number.strip())):
-                _ui_material_preview(preview, material_description_errors(preview))
-            else:
-                st.caption("Urutan deskripsi otomatis: BRAND; NAMA BARANG; PART NUMBER, maksimal 40 karakter.")
+            preview = submitted_material_description({"brand": brand, "material_name": material_name, "part_number": part_number})
+            problems = material_description_errors(preview)
+            invalid_descriptions = invalid_descriptions or bool(problems)
+            _ui_material_preview(preview, problems)
+            st.caption("Spasi di dalam Brand, Nama Barang, dan Part Number diperbolehkan. Jangan beri spasi sebelum atau sesudah titik koma (;). Maksimal 40 karakter termasuk spasi dan tanda baca.")
 
             items.append(
                 {
-                    "material_name": material_name.strip(),
-                    "brand": brand.strip(),
-                    "part_number": part_number.strip(),
+                    "material_name": material_name,
+                    "brand": brand,
+                    "part_number": part_number,
                     "material_type": material_type or "",
                     "material_group": material_group or "",
                     "uom": uom or "",
@@ -5362,7 +5965,7 @@ def render_request_form_page(user: dict, request_service: RequestService, approv
                 st.session_state["request_reset_pending"] = True
                 st.rerun()
         with submit_col:
-            submit_clicked = st.button("Kirim Permintaan Master Material", key="submit_request", type="primary", use_container_width=True, disabled=st.session_state["is_submitting_request"])
+            submit_clicked = st.button("Kirim Permintaan Master Material", key="submit_request", type="primary", use_container_width=True, disabled=st.session_state["is_submitting_request"] or invalid_descriptions)
 
     if submit_clicked:
         errors = validate_request_payload(payload, items, image_uploaded=image_file is not None)
@@ -5681,44 +6284,41 @@ def render_approval_page(user: dict, request_service: RequestService, approval_s
                 st.warning("Deskripsi saat ini belum memenuhi standar: " + " ".join(current_problems))
             else:
                 st.success(f"Deskripsi saat ini sesuai format dan batas {DESCRIPTION_MAX_LENGTH} karakter.")
-            sap_code = ""
-            if role == ROLE_L3:
-                sap_key = f"approval_sap_code_{selected_request}_{selected_item_no}"
-                saved_code = str(item_row.get("kode_material_sap", "") or "").strip()
-                active_sap_item = (str(selected_request), str(selected_item_no))
-                if st.session_state.get("sap_active_item") != active_sap_item:
-                    st.session_state[sap_key] = saved_code
-                    st.session_state["sap_active_item"] = active_sap_item
-                sap_code = st.text_input(
-                    "Kode Material SAP",
-                    key=sap_key,
-                    placeholder="Masukkan kode material SAP",
-                    max_chars=80,
-                )
-                if st.button("Simpan Kode Material SAP", key=f"save_sap_{selected_request}_{selected_item_no}",
-                             use_container_width=True):
-                    try:
-                        approval_service.save_sap_code(selected_request, selected_item_no, user, sap_code)
-                        st.success("Kode Material SAP tersimpan permanen ke Google Sheets.")
-                    except (SheetsServiceError, ValueError, PermissionError) as exc:
-                        st.error(str(exc))
-                if not sap_code.strip():
-                    st.warning("Kode Material SAP harus dilengkapi sebelum Setujui & lanjutkan.")
+            classification = ""
+            code_mapping_error = False
+            if role in {ROLE_L3, ROLE_L4}:
+                try:
+                    master = read_material_code_master()
+                    options = list(master[1])
+                    stored = str(item_row.get("inventory_classification", "") or "").strip()
+                    classification = st.selectbox("Inventory Classification *", options,
+                        index=options.index(stored) if stored in options else None,
+                        placeholder="Pilih klasifikasi sesuai material",
+                        key=f"code_class_{role}_{selected_request}_{selected_item_no}") or ""
+                    sub, prefix = resolve_material_prefix(item_row.get("material_group"), classification, master)
+                    st.caption(f"Sub Category: {sub} | Prefix: {prefix}")
+                    st.info("Kode material lengkap diterbitkan otomatis saat L4 menyetujui item. Nomor urut belum dicadangkan.")
+                except (ValueError, SheetsServiceError) as exc:
+                    code_mapping_error = True
+                    st.warning(str(exc))
+                except Exception as exc:
+                    code_mapping_error = True
+                    st.error(f"Master kode material belum dapat dibaca: {exc}")
             if role in {ROLE_L1, ROLE_L3}:
                 recommendation = st.text_input(
                     "Rekomendasi Deskripsi Material" + (" *" if needs_recommendation else " (opsional)"),
                     key=f"approval_recommendation_{selected_request}_{selected_item_no}",
                     max_chars=DESCRIPTION_MAX_LENGTH,
-                    placeholder="BRAND; NAMA BARANG; PART NUMBER",
-                    help="Tepat dua titik koma; maksimal 40 karakter termasuk spasi/tanda baca. "
+                    placeholder="BRAND;NAMA BARANG;PART NUMBER",
+                    help="Spasi di dalam bagian diperbolehkan, tetapi tidak sebelum atau sesudah titik koma (;). Tepat dua titik koma; maksimal 40 karakter termasuk spasi dan tanda baca. "
                          "Rekomendasi L3 akan menggantikan rekomendasi L1 hanya jika L3 menyetujui.",
                 )
-                if recommendation.strip():
+                if recommendation:
                     rec_problems = material_description_errors(recommendation)
                     if rec_problems:
                         st.error(" ".join(rec_problems))
                     else:
-                        st.caption(f"{len(recommendation.strip())}/{DESCRIPTION_MAX_LENGTH} karakter. Rekomendasi valid.")
+                        st.caption(f"{len(recommendation)}/{DESCRIPTION_MAX_LENGTH} karakter. Rekomendasi valid.")
                 else:
                     st.caption(f"{len(recommendation)}/{DESCRIPTION_MAX_LENGTH} karakter. "
                                "Kosongkan jika deskripsi saat ini sudah benar.")
@@ -5729,10 +6329,10 @@ def render_approval_page(user: dict, request_service: RequestService, approval_s
                     "Koreksi Deskripsi Final" + (" *" if needs_recommendation else " (opsional)"),
                     key=f"approval_final_recommendation_{selected_request}_{selected_item_no}",
                     max_chars=DESCRIPTION_MAX_LENGTH,
-                    placeholder="BRAND; NAMA BARANG; PART NUMBER",
-                    help="Kosongkan untuk mengesahkan rekomendasi sebelumnya. Jika diisi, nilai ini menjadi deskripsi final di SAP READY.",
+                    placeholder="BRAND;NAMA BARANG;PART NUMBER",
+                    help="Spasi di dalam bagian diperbolehkan, tetapi tidak sebelum atau sesudah titik koma (;). Maksimal 40 karakter termasuk spasi dan tanda baca. Kosongkan untuk mengesahkan rekomendasi sebelumnya.",
                 )
-                final_preview = _description_part(recommendation) or current_description
+                final_preview = recommendation or current_description
                 final_problems = material_description_errors(final_preview)
                 if final_problems:
                     st.error(" ".join(final_problems))
@@ -5751,8 +6351,9 @@ def render_approval_page(user: dict, request_service: RequestService, approval_s
             if "approval_processing" not in st.session_state:
                 st.session_state["approval_processing"] = False
             approve_disabled = (st.session_state["approval_processing"]
-                                or (needs_recommendation and not recommendation.strip())
-                                or (bool(recommendation.strip()) and bool(material_description_errors(recommendation)))
+                                or code_mapping_error
+                                or (needs_recommendation and not recommendation)
+                                or (bool(recommendation) and bool(material_description_errors(recommendation)))
                                 or (role == ROLE_L4 and bool(material_description_errors(recommendation or current_description))))
             approve_clicked = st.button(
                 "Setujui & finalkan" if role == ROLE_L4 else "Setujui & lanjutkan",
@@ -5779,7 +6380,7 @@ def render_approval_page(user: dict, request_service: RequestService, approval_s
                         note,
                         item_no=selected_item_no,
                         recommended_material_name=recommendation,
-                        sap_material_code=sap_code,
+                        inventory_classification=classification,
                     )
                     st.session_state["approval_flash"] = (
                         f"{selected_request} Item #{selected_item_no} berhasil disetujui. "
@@ -6755,14 +7356,15 @@ def _inject_usability_css() -> None:
     .ux-item-no {margin-top:18px;font-size:15px;font-weight:730;color:#234761;}
     .ux-item-no span {font-size:12px;font-weight:550;color:#668399;padding-left:8px;}
     .ux-preview {margin:9px 0 17px;padding:13px 16px;border-radius:11px;border:1px solid #cde7da;background:#f0fbf5;}
-    .ux-preview-warning {background:#fff9ec;border-color:#f1d8a2;}
+    .ux-preview-warning {background:#fff1f1;border-color:#e7a5a5;}
     .ux-preview-top {display:flex;justify-content:space-between;gap:10px;align-items:center;margin-bottom:8px;}
     .ux-preview-top strong {font-size:12.5px;color:#29516a;}
     .ux-preview-top span {font-size:12px;font-weight:730;color:#3d7189;}
+    .ux-preview-warning .ux-preview-top span {color:#b42318;}
     .ux-preview-value {font-size:14px;font-weight:770;color:#1d5e83;overflow-wrap:anywhere;line-height:1.5;}
-    .ux-preview-warning .ux-preview-value {color:#a16d1b;}
+    .ux-preview-warning .ux-preview-value {color:#b42318;}
     .ux-preview small {display:block;font-size:11.8px;line-height:1.55;color:#587e6a;margin-top:5px;}
-    .ux-preview-warning small {color:#906d32;}
+    .ux-preview-warning small {color:#a12b2b;}
     .ux-timeline {display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:7px;margin:12px 0 18px;}
     .ux-timeline-step {display:flex;align-items:center;flex-direction:column;text-align:center;
         border:1px solid #e4ebf2;border-radius:10px;background:#f7f9fc;padding:12px 6px;min-width:0;}
@@ -6810,6 +7412,7 @@ def _inject_usability_css() -> None:
         .bima-page-intro,.bima-form-panel-head,.bima-role-hero {border-color:#364962 !important;}
         .bima-form-panel-head,.bima-page-intro {background:#1b3147 !important;}
         .ux-preview-value {color:#c8e7ff !important;}
+        .ux-preview-warning .ux-preview-value,.ux-preview-warning .ux-preview-top span {color:#ffb4b4 !important;}
         .ux-overview,.ux-overview-step,.ux-timeline-step,.ux-description-box,.ux-preview,
         div[data-testid="stVerticalBlockBorderWrapper"]:has(.ux-list-card-marker):not(:has(.bima-list-panel-marker,.bima-activity-panel-marker,.bima-form-shell-marker,.bima-detail-panel-marker)),
         div[data-testid="stVerticalBlockBorderWrapper"]:has(.ux-activity-card-marker):not(:has(.bima-list-panel-marker,.bima-activity-panel-marker,.bima-form-shell-marker,.bima-detail-panel-marker)),
@@ -7710,7 +8313,7 @@ def _render_app() -> None:
     approval_service = ApprovalService(request_service)
     profile_service = ProfileService()
 
-    if not st.session_state.get("worksheets_checked", False):
+    if not st.session_state.get("worksheets_checked_material_code_v1", False):
         with st.spinner("Menyiapkan struktur data aplikasi..."):
             # Fetch worksheet metadata once. The previous implementation checked
             # every sheet with a separate API call, which could trigger Google
@@ -7750,15 +8353,30 @@ def _render_app() -> None:
                 ensure_sheet_columns(SHEET_DOCUMENTS, DOCUMENT_HEADERS)
             if SHEET_ACTIVITY in existing_titles:
                 ensure_sheet_columns(SHEET_ACTIVITY, ACTIVITY_HEADERS)
-        st.session_state["worksheets_checked"] = True
+        st.session_state["worksheets_checked_material_code_v1"] = True
 
-    if not st.session_state.get("sap_ready_checked", False) and user.get("role") in {ROLE_L3, ROLE_L4}:
+    if not st.session_state.get("material_code_master_checked_v1", False):
+        try:
+            ensure_material_code_master()
+            st.session_state["material_code_master_checked_v1"] = True
+        except Exception as exc:
+            st.warning(f"Master Kode Material belum siap: {exc}")
+    if not st.session_state.get("sap_ready_material_code_checked_v2", False) and user.get("role") in {ROLE_L3, ROLE_L4}:
         try:
             ensure_sap_ready_sheet()
-            st.session_state["sap_ready_checked"] = True
+            st.session_state["sap_ready_material_code_checked_v2"] = True
         except Exception as exc:
             st.warning(f"SAP READY belum tersedia: {exc}")
             if st.button("Coba ulang SAP READY", key="retry_sap_ready"):
+                st.rerun()
+
+    if not st.session_state.get("operational_sheet_visibility_checked_material_code_v1", False):
+        try:
+            ensure_operational_sheet_visibility()
+            st.session_state["operational_sheet_visibility_checked_material_code_v1"] = True
+        except Exception as exc:
+            st.warning(f"Tampilan worksheet belum dapat disederhanakan: {exc}")
+            if st.button("Coba ulang pengaturan worksheet", key="retry_sheet_visibility"):
                 st.rerun()
 
     current_page = str(st.session_state.get("current_page", PAGE_DASHBOARD))
