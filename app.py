@@ -1954,6 +1954,27 @@ def aggregate_item_status(items: pd.DataFrame) -> str:
     return statuses[0]
 
 
+def material_result_summary(items: pd.DataFrame) -> list[dict[str, str]]:
+    """Per-item public result; never expose draft codes before final approval."""
+    results = []
+    for _, item in items.iterrows():
+        status = canonical_status(item.get("status", ""))
+        code = _description_part(item.get("kode_material_sap", ""))
+        if code == "-":
+            code = ""
+        if status == STATUS_APPROVED_FINAL:
+            value = code or "Belum terbit - hubungi PIC Persediaan (L3)"
+        elif status == STATUS_REJECTED:
+            value = "Ditolak - kode tidak diterbitkan"
+        else:
+            value = "Menunggu final approval L4"
+        results.append({"item_no": _description_part(item.get("item_no", "")),
+                        "description": final_material_description(item) or latest_material_description(item),
+                        "code": code if status == STATUS_APPROVED_FINAL else "",
+                        "status": status, "display": value})
+    return results
+
+
 class RequestService:
     def get_items_df(self, fresh: bool = False) -> pd.DataFrame:
         if not worksheet_exists(SHEET_REQUESTS):
@@ -2006,6 +2027,8 @@ class RequestService:
             first = group.iloc[0].to_dict()
             names = [str(v).strip() for v in group["material_name"].tolist() if str(v).strip()]
             groups = [str(v).strip() for v in group["material_group"].tolist() if str(v).strip()]
+            first["material_results"] = material_result_summary(group)
+            first["kode_material_display"] = "; ".join(r["code"] for r in first["material_results"] if r["code"])
             first["item_count"] = len(group)
             first["approved_item_count"] = int((group["status"].astype(str) == STATUS_APPROVED_FINAL).sum())
             first["rejected_item_count"] = int((group["status"].astype(str) == STATUS_REJECTED).sum())
@@ -2298,6 +2321,7 @@ class RequestService:
                 "material_description_final": (final_desc[0] if len(final_desc) == 1
                                                else f"{sum(bool(v) for v in final_desc)}/{len(group)} item final"),
                 "recommendation_source": source,
+                "material_results": material_result_summary(group),
             })
         result = pd.DataFrame(rows)
         result["_sort_dt"] = pd.to_datetime(result["last_action_at"], errors="coerce", utc=True)
@@ -4986,6 +5010,22 @@ def _cell(value: Any, *, bold: bool = False) -> None:
     st.markdown(f'<div class="bima-table-cell" style="{weight}">{text}</div>', unsafe_allow_html=True)
 
 
+def render_inline_material_results(row: Any) -> None:
+    results = row.get("material_results", [])
+    if not isinstance(results, list) or not results:
+        return
+    st.markdown('<div class="ux-label" style="margin-top:8px">HASIL KODE MATERIAL SAP</div>', unsafe_allow_html=True)
+    for result in results:
+        code = result.get("code", "")
+        label = "Item #" + str(result.get("item_no", ""))
+        description = str(result.get("description", ""))
+        display = html.escape(str(result.get("display", "")))
+        css = "ux-list-final" if code else "ux-list-pending"
+        st.markdown(f'<div class="ux-list-sub">{html.escape(label)}: {html.escape(description)}</div>'
+                    f'<div class="{css}" style="font-weight:600;overflow-wrap:anywhere">{display}</div>',
+                    unsafe_allow_html=True)
+
+
 def render_request_table(
     df: pd.DataFrame,
     key_prefix: str,
@@ -5022,6 +5062,7 @@ def render_request_table(
                     f'<div class="ux-list-sub">Material group: {html.escape(group)}</div>',
                     unsafe_allow_html=True,
                 )
+                render_inline_material_results(row)
             with state:
                 st.markdown(status_badge_html(str(row.get('status', ''))), unsafe_allow_html=True)
                 if rejected:
@@ -5063,6 +5104,7 @@ def render_activity_table(df: pd.DataFrame, key_prefix: str, *, max_rows: int = 
                     f'<div class="{"ux-list-final" if final else "ux-list-pending"}">{("FINAL: " + html.escape(final)) if final else "Belum final, masih dalam alur persetujuan"}</div>',
                     unsafe_allow_html=True,
                 )
+                render_inline_material_results(row)
             with step:
                 st.markdown(
                     '<div class="ux-label">POSISI PROSES</div>'
@@ -5413,6 +5455,10 @@ def render_dashboard_page(user: dict, request_service: RequestService, approval_
                        use_container_width=True, icon=':material/add_circle:'):
             st.session_state['current_page'] = PAGE_REQUEST_FORM
             st.rerun()
+    if role == ROLE_USER and st.button("Perbarui hasil kode material", key="dashboard_refresh_codes"):
+        clear_data_cache(SHEET_REQUESTS)
+        clear_data_cache(SHEET_APPROVALS)
+        st.rerun()
     render_workflow_overview(ROLE_LEVEL.get(role, 'SUBMITTED'), dashboard=True)
     metrics = request_service.get_dashboard_metrics(user)
     counts = metrics.get('status_counts', {}) or {}
@@ -6101,6 +6147,10 @@ def render_request_form_page(user: dict, request_service: RequestService, approv
     with st.container(border=True):
         st.markdown('<span class="bima-list-panel-marker"></span>', unsafe_allow_html=True)
         section_heading("Daftar Permohonan Master Material", "Seluruh histori pengajuan data master material")
+        if st.button("Perbarui hasil kode material", key="request_form_refresh_codes"):
+            clear_data_cache(SHEET_REQUESTS)
+            clear_data_cache(SHEET_APPROVALS)
+            st.rerun()
         requests = request_service.get_scoped_headers(user)
         filtered = _request_filters(requests)
         spacer, ex2 = st.columns([5.7, 1], gap="small")
@@ -6179,7 +6229,8 @@ def _request_filters(df: pd.DataFrame) -> pd.DataFrame:
         mask = (
             out["request_id"].astype(str).str.lower().str.contains(q, na=False)
             | out["nama_pemohon"].astype(str).str.lower().str.contains(q, na=False)
-            | out["material_name_display"].astype(str).str.lower().str.contains(q, na=False)
+            | out["material_name_display"].astype(str).str.lower().str.contains(q, na=False, regex=False)
+            | out["kode_material_display"].astype(str).str.lower().str.contains(q, na=False, regex=False)
         )
         out = out[mask]
     if isinstance(period, tuple) and len(period) == 2:
@@ -6535,6 +6586,10 @@ def render_request_history_page(user: dict, request_service: RequestService, app
         "Riwayat Permohonan",
         "Pantau seluruh request yang pernah diajukan, termasuk item yang masih diproses, telah selesai, atau telah ditolak sebagai keputusan final approval.",
     )
+    if st.button("Perbarui hasil kode material", key="history_refresh_codes"):
+        clear_data_cache(SHEET_REQUESTS)
+        clear_data_cache(SHEET_APPROVALS)
+        st.rerun()
     df = request_service.get_scoped_headers(user)
     status_series = df["status"].astype(str) if not df.empty else pd.Series(dtype=str)
 
@@ -6551,7 +6606,7 @@ def render_request_history_page(user: dict, request_service: RequestService, app
             site_options = ["Semua"] + (sorted(v for v in df["site"].astype(str).unique() if v) if not df.empty else [])
             site_filter = st.selectbox("Area / Site", site_options, key="history_site")
         with f4:
-            material_search = st.text_input("Nama Material", key="history_material", placeholder="Cari nama material atau REQ ID")
+            material_search = st.text_input("Nama Material", key="history_material", placeholder="Cari nama, REQ ID, atau kode material")
 
     st.markdown('<div class="bima-vgap-12"></div>', unsafe_allow_html=True)
     if df.empty:
@@ -6582,7 +6637,8 @@ def render_request_history_page(user: dict, request_service: RequestService, app
             q = material_search.strip().lower()
             filtered = filtered[
                 filtered["request_id"].astype(str).str.lower().str.contains(q, na=False)
-                | filtered["material_name_display"].astype(str).str.lower().str.contains(q, na=False)
+                | filtered["material_name_display"].astype(str).str.lower().str.contains(q, na=False, regex=False)
+                | filtered["kode_material_display"].astype(str).str.lower().str.contains(q, na=False, regex=False)
             ]
 
     st.markdown('<div class="bima-vgap-16"></div>', unsafe_allow_html=True)
