@@ -168,6 +168,7 @@ SHEET_MATERIAL_GROUP = "Master Material Group"
 SHEET_AREA_SITE = "Master Area Site"
 SHEET_AUDIT = "Audit Log"
 SHEET_SEQUENCE = "System Sequence"
+SHEET_SAP_READY = "SAP READY"
 
 BASE_DIR = _RUNTIME_DIR
 ASSET_DIR = BASE_DIR / "assets"
@@ -1144,6 +1145,10 @@ def get_worksheet_titles_cached() -> tuple[str, ...]:
 @st.cache_data(ttl=CACHE_TTL_SECONDS, show_spinner=False)
 def get_sheet_records_cached(sheet_name: str) -> list[dict[str, Any]]:
     try:
+        if sheet_name == SHEET_REQUESTS:
+            lookup = _header_lookup(get_headers(sheet_name))
+            keep_text = [lookup[k] for k in ("kode_material_sap", "storage_location", "site_code", "profit_center", "valuation_class") if k in lookup]
+            return _google_retry(lambda: get_worksheet(sheet_name).get_all_records(default_blank="", numericise_ignore=keep_text))
         return _google_retry(lambda: get_worksheet(sheet_name).get_all_records(default_blank=""))
     except SheetsServiceError:
         raise
@@ -1211,6 +1216,10 @@ def worksheet_exists(sheet_name: str) -> bool:
 def read_records(sheet_name: str, fresh: bool = False) -> list[dict[str, Any]]:
     if fresh:
         try:
+            if sheet_name == SHEET_REQUESTS:
+                lookup = _header_lookup(get_headers(sheet_name))
+                keep_text = [lookup[k] for k in ("kode_material_sap", "storage_location", "site_code", "profit_center", "valuation_class") if k in lookup]
+                return _google_retry(lambda: get_worksheet(sheet_name).get_all_records(default_blank="", numericise_ignore=keep_text))
             return _google_retry(lambda: get_worksheet(sheet_name).get_all_records(default_blank=""))
         except Exception as exc:
             if isinstance(exc, SheetsServiceError):
@@ -1229,7 +1238,7 @@ def _header_lookup(headers: Iterable[str]) -> dict[str, int]:
     return {normalize_header(header): idx for idx, header in enumerate(headers, start=1) if str(header).strip()}
 
 
-def append_dict(sheet_name: str, data: dict[str, Any]) -> int:
+def append_dict(sheet_name: str, data: dict[str, Any], value_input_option: str = "USER_ENTERED") -> int:
     """Append a dict using the worksheet's existing header order.
 
     Returns the appended row number when Google returns an updated range.
@@ -1243,7 +1252,7 @@ def append_dict(sheet_name: str, data: dict[str, Any]) -> int:
     normalized_data = {normalize_header(k): v for k, v in data.items()}
     row = [normalized_data.get(normalize_header(header), "") for header in headers]
     try:
-        result = _google_retry(lambda: ws.append_row(row, value_input_option="USER_ENTERED"))
+        result = _google_retry(lambda: ws.append_row(row, value_input_option=value_input_option))
         clear_data_cache(sheet_name)
     except Exception as exc:
         raise SheetsServiceError(f'Gagal menambahkan data ke worksheet "{sheet_name}".') from exc
@@ -1485,6 +1494,8 @@ def update_row_by_keys(
 
     if not batch:
         return 0
+    if matched != 1:
+        raise SheetsServiceError("Kunci request/item tidak unik; tidak ada data yang diubah.")
     try:
         _google_retry(lambda: ws.batch_update(batch, value_input_option=value_input_option))
         clear_data_cache(sheet_name)
@@ -1564,7 +1575,7 @@ def create_worksheet_if_missing(sheet_name: str, headers: list[str], rows: int =
         raise SheetsServiceError(f'Gagal membuat worksheet "{sheet_name}".') from exc
 
 
-def append_dicts(sheet_name: str, rows_data: list[dict[str, Any]]) -> int:
+def append_dicts(sheet_name: str, rows_data: list[dict[str, Any]], value_input_option: str = "USER_ENTERED") -> int:
     """Append multiple dictionaries in one Google Sheets request."""
     if not rows_data:
         return 0
@@ -1579,7 +1590,7 @@ def append_dicts(sheet_name: str, rows_data: list[dict[str, Any]]) -> int:
         normalized_data = {normalize_header(k): v for k, v in data.items()}
         rows.append([normalized_data.get(normalize_header(header), "") for header in headers])
     try:
-        _google_retry(lambda: ws.append_rows(rows, value_input_option="USER_ENTERED"))
+        _google_retry(lambda: ws.append_rows(rows, value_input_option=value_input_option))
         clear_data_cache(sheet_name)
         return len(rows)
     except Exception as exc:
@@ -1875,7 +1886,7 @@ class RequestService:
                     if str(entry.get("action", "")).upper() != "APPROVED":
                         continue
                     level = str(entry.get("level", "")).upper()
-                    if level not in {"L1", "L3"}:
+                    if level not in {"L1", "L3", "L4"}:
                         continue
                     rec = _description_part(entry.get("recommended_material_name", ""))
                     if rec:
@@ -2072,7 +2083,7 @@ class RequestService:
                 "last_recommended_level": "",
                 "last_recommended_by": "",
             })
-        append_dicts(SHEET_REQUESTS, rows)
+        append_dicts(SHEET_REQUESTS, rows, value_input_option="RAW")
 
         if worksheet_exists(SHEET_APPROVALS):
             ensure_sheet_columns(SHEET_APPROVALS, APPROVAL_HEADERS)
@@ -2308,6 +2319,122 @@ class RequestService:
 
 
 # ============================== services/approval_service.py ==============================
+# ============================== SAP final template ==============================
+SAP_TEMPLATE_HEADERS = [
+    "No. Request", "AREA", "Material Number (Optional)",
+    "Material type (Mandatory)", "Material Name (Mandatory)",
+    "Old material number (Optional)", "Material Group (Mandatory)",
+    "Base Unit (Mandatory)", "Plant (Mandatory)", "Purch. Group", "MRP Type",
+    "MRP Controller", "MRP Group", "Lot Sizing Procedure", "Max.Stock Level",
+    "Reorder Point", "Avail. check", "Safety Stock", "Profit Center (Mandatory)",
+    "Plant 1 (Mandatory)", "Stor. Loc. (Mandatory)", "Price control", "Moving price",
+    "Price unit", "Valuation Class (Mandatory)", "Valuation Cat.", "Valuation Type",
+    "TKDN (Optional)", "Approval Manper", "Approval Manager Keuangan",
+    "Item No. (Kontrol)", "Status Validasi (Kontrol)",
+]
+SAP_REQUIRED_FIELDS = [
+    ("request_id", "No. Request"), ("area", "AREA"),
+    ("material_type", "Material Type"), ("material_group", "Material Group"),
+    ("uom", "Base Unit"), ("site_code", "Plant"),
+    ("profit_center", "Profit Center"), ("storage_location", "Storage Location"),
+    ("valuation_class", "Valuation Class"),
+]
+_SAP_SETUP_LOCK = threading.Lock()
+
+
+def sap_ready_formula(headers: list[str], separator: str = ",") -> str:
+    """A single spill formula projects approved rows from the source of truth."""
+    lookup = _header_lookup(headers)
+    def col(field: str) -> str:
+        number = lookup.get(normalize_header(field))
+        if not number:
+            raise SheetsServiceError(f"Kolom sumber SAP tidak ditemukan: {field}")
+        letter = re.sub(r"[0-9]", "", rowcol_to_a1(1, number))
+        return f"'{SHEET_REQUESTS}'!{letter}2:{letter}"
+    def fn(name: str, *args: str) -> str:
+        return name + "(" + separator.join(args) + ")"
+    rid = col("request_id")
+    nonempty = rid + '<>""'
+    blank = fn("IF", nonempty, '""', '""')
+    def as_text(field: str) -> str:
+        return fn("IF", col(field) + '=""', '""', fn("TO_TEXT", col(field)))
+    final = as_text("material_description_final")
+    loc = as_text("storage_location")
+    # Restore four-digit storage location for legacy rows stored as numbers.
+    loc = fn("IF", loc + '=""', '""', fn("IF", fn("REGEXMATCH", loc, '"^[0-9]{1,4}$"'), fn("RIGHT", '"0000"&' + loc, '4'), loc))
+    # Approval Manper maps to L4 Manager Area. The screenshot's Manager Keuangan
+    # title is not present in this workflow; do not assert that person's approval.
+    ok = fn("IF", nonempty, '"ok"', '""')
+    missing = [fn("LEN", fn("TRIM", as_text(field))) + '=0' for field, _ in SAP_REQUIRED_FIELDS]
+    invalid = fn("LEN", final) + '>40'
+    bad_format = fn("IF", fn("REGEXMATCH", final, r'"^[^;]*[^;\s][^;]*;[^;]*[^;\s][^;]*;[^;]*[^;\s][^;]*$"'), '0', '1')
+    validation = fn("IF", '(' + '+'.join('(' + term + ')' for term in missing + [invalid, bad_format]) + ')>0', '"PERLU CEK"', '"LENGKAP (atribut tersedia)"')
+    fields = [rid, as_text("area"), as_text("Kode Material SAP"), as_text("material_type"), final,
+              blank, as_text("material_group"), as_text("uom"), as_text("site_code"),
+              *([blank] * 9), as_text("profit_center"), as_text("site_code"), loc,
+              blank, blank, blank, as_text("valuation_class"), blank, blank, blank, ok, blank,
+              as_text("item_no"), validation]
+    assert len(fields) == len(SAP_TEMPLATE_HEADERS)
+    # Only explicit item-level final approval is eligible; no pending or rejected rows.
+    # Legacy labels approved/final approved are accepted as in canonical_status().
+    status = fn("REGEXREPLACE", fn("UPPER", fn("TRIM", col("status"))), '"[^A-Z0-9]+"', '"_"')
+    accepted = fn("REGEXMATCH", status, '"^(APPROVED_FINAL|FINAL_APPROVED|APPROVED)$"')
+    return '=' + fn("ARRAYFORMULA", fn("IFNA", fn("FILTER", fn("HSTACK", *fields), nonempty, accepted), '""'))
+
+
+def ensure_sap_ready_sheet() -> None:
+    """Initialize a dedicated worksheet without touching the legacy TEMPLATE."""
+    with _SAP_SETUP_LOCK:
+        book = get_spreadsheet()
+        source = _google_retry(lambda: book.worksheet(SHEET_REQUESTS))
+        headers = _google_retry(lambda: source.row_values(1))
+        metadata = _google_retry(lambda: book.fetch_sheet_metadata(params={"fields": "properties(locale)"}))
+        locale = str(metadata.get("properties", {}).get("locale", "en_US")).lower()
+        # Comma-decimal locales use semicolons between function arguments.
+        separator = ";" if locale.split("_")[0] in {"id", "de", "fr", "es", "it", "pt", "nl", "ru", "pl", "tr", "vi", "da", "fi", "sv", "no", "cs", "hu", "ro", "uk", "el"} else ","
+        formula = sap_ready_formula(headers, separator)
+        try:
+            ws = _google_retry(lambda: book.worksheet(SHEET_SAP_READY))
+        except gspread.WorksheetNotFound:
+            try:
+                ws = book.add_worksheet(title=SHEET_SAP_READY, rows=max(1000, source.row_count), cols=len(SAP_TEMPLATE_HEADERS))
+            except Exception:
+                # A concurrent browser may have initialized the sheet already.
+                ws = _google_retry(lambda: book.worksheet(SHEET_SAP_READY))
+            clear_sheet_metadata_cache()
+        existing = _google_retry(lambda: ws.get("A1:AF2", value_render_option="FORMULA"))
+        if existing and any(existing[0]):
+            if list(existing[0]) != SAP_TEMPLATE_HEADERS:
+                raise SheetsServiceError("Header SAP READY tidak sesuai; data lama tidak ditimpa. Periksa worksheet tersebut.")
+            if len(existing) > 1 and any(existing[1]):
+                if str(existing[1][0]).replace(" ", "") not in {formula.replace(" ", ""), sap_ready_formula(headers, "," if separator == ";" else ";").replace(" ", "")}:
+                    raise SheetsServiceError("Formula SAP READY telah diubah; sistem tidak menimpa data manual. Periksa A2.")
+                if ws.row_count < source.row_count:
+                    _google_retry(lambda: ws.resize(rows=source.row_count))
+                cell = _google_retry(lambda: ws.acell("A2")).value
+                if cell in {"#ERROR!", "#REF!", "#NAME?", "#VALUE!", "#N/A"}:
+                    raise SheetsServiceError(f"SAP READY belum berfungsi: {cell}. Periksa A2.")
+                return
+        # Avoid overwriting an existing worksheet with data outside its header.
+        all_values = _google_retry(lambda: ws.get_all_values())
+        if any(any(row) for row in all_values[1:]):
+            raise SheetsServiceError("SAP READY sudah berisi data manual. Pindahkan data tersebut terlebih dahulu.")
+        if ws.row_count < source.row_count or ws.col_count < len(SAP_TEMPLATE_HEADERS):
+            _google_retry(lambda: ws.resize(rows=max(ws.row_count, source.row_count), cols=max(ws.col_count, len(SAP_TEMPLATE_HEADERS))))
+        _google_retry(lambda: ws.update([SAP_TEMPLATE_HEADERS], "A1:AF1", value_input_option="RAW"))
+        _google_retry(lambda: ws.update([[formula]], "A2", value_input_option="USER_ENTERED"))
+        # Some Sheets API locales parse US syntax even if the UI uses semicolons.
+        # Verify the formula result and try the other separator on parse error only.
+        cell = _google_retry(lambda: ws.acell("A2")).value
+        if cell == "#ERROR!":
+            alt = sap_ready_formula(headers, "," if separator == ";" else ";")
+            _google_retry(lambda: ws.update([[alt]], "A2", value_input_option="USER_ENTERED"))
+            cell = _google_retry(lambda: ws.acell("A2")).value
+        if cell in {"#ERROR!", "#REF!", "#NAME?", "#VALUE!", "#N/A"}:
+            raise SheetsServiceError(f"Formula SAP READY belum berhasil: {cell}. Periksa A2 sebelum finalisasi.")
+        clear_data_cache(SHEET_SAP_READY)
+
+
 class ApprovalService:
     def __init__(self, request_service: RequestService | None = None) -> None:
         self.requests = request_service or RequestService()
@@ -2500,32 +2627,23 @@ class ApprovalService:
         current_description = latest_material_description(item)
         recommendation = _description_part(recommended_material_name)
 
-        # PIC Area (L1) and PIC Persediaan (L3) can propose replacements.
-        # The latest *approved* proposal wins; L2/L4 never overwrite it.
-        if role in {ROLE_L1, ROLE_L3}:
-            if recommendation:
-                problems = material_description_errors(recommendation)
-                if problems:
-                    raise ValueError("Rekomendasi tidak valid: " + " ".join(problems))
-                updated_description = recommendation
-            else:
-                updated_description = current_description
+        # L1/L3 may recommend; L4 may make the final correction. L2 is read-only.
+        if role in {ROLE_L1, ROLE_L3, ROLE_L4}:
+            updated_description = recommendation or current_description
             problems = material_description_errors(updated_description)
             if problems:
-                raise ValueError(
-                    f"{ROLE_TITLES[role]} harus memberikan rekomendasi yang benar "
-                    "sebelum menyetujui item. " + " ".join(problems)
-                )
+                raise ValueError(f"{ROLE_TITLES[role]}: " + " ".join(problems))
         else:
             recommendation = ""
             updated_description = current_description
-            if role == ROLE_L4:
-                problems = material_description_errors(updated_description)
-                if problems:
-                    raise ValueError(
-                        "Manager Area tidak dapat menetapkan deskripsi material final "
-                        "yang belum memenuhi standar. " + " ".join(problems)
-                    )
+
+        if role == ROLE_L4:
+            missing = [label for field, label in SAP_REQUIRED_FIELDS
+                       if not _description_part(item.get(field, ""))]
+            if missing:
+                raise ValueError("Atribut SAP wajib belum lengkap: " + ", ".join(missing))
+            # Prepare the derived sheet before finalization; no duplicated manual rows.
+            ensure_sap_ready_sheet()
 
         if role == ROLE_L3:
             self.save_sap_code(request_id, resolved_item_no, user, code)
@@ -2552,6 +2670,7 @@ class ApprovalService:
                 "from_status": current_status,
                 "to_status": next_status,
             },
+            value_input_option="RAW",
         )
 
         updates: dict[str, Any] = {
@@ -2571,8 +2690,9 @@ class ApprovalService:
             SHEET_REQUESTS,
             {"request_id": request_id, "item_no": resolved_item_no},
             updates,
+            value_input_option="RAW",
         )
-        if not changed:
+        if changed != 1:
             raise SheetsServiceError("Item tidak ditemukan saat memperbarui status.")
 
         # Dokumen Keputusan per Item akan diterbitkan ketika pengguna membuka
@@ -4389,7 +4509,7 @@ def render_approval_review_information(role: str, item_row: dict[str, Any], hist
             rec = _description_part(event.get("recommended_material_name", ""))
             if rec and str(event.get("action", "")).upper() == "APPROVED":
                 level = str(event.get("level", "")).upper()
-                if level not in {"L1", "L3"}:
+                if level not in {"L1", "L3", "L4"}:
                     continue
                 has_recommendation = True
                 st.caption(
@@ -4505,7 +4625,7 @@ def render_request_detail(detail, history: pd.DataFrame, *, show_title: bool = T
         sap_view = items[["item_no", "kode_material_sap", "pic_input_sap", "waktu_input_kode_sap", "status_input_sap"]].copy()
         sap_view.columns = ["No Item", "Kode Material SAP", "PIC Persediaan", "Waktu Input", "Status Input SAP"]
         render_readonly_table(sap_view, "Belum ada kode SAP.")
-    section_heading("Deskripsi Material dan Riwayat Koreksi", "Original tetap tersimpan; rekomendasi yang disetujui terakhir menjadi acuan dan ditetapkan final oleh L4")
+    section_heading("Deskripsi Material dan Riwayat Koreksi", "Original tetap tersimpan; L4 dapat mengoreksi atau mengesahkan rekomendasi terakhir")
     for _, item in items.iterrows():
         no = _description_part(item.get("item_no"))
         status = canonical_status(item.get("status"))
@@ -5425,7 +5545,7 @@ def render_approval_page(user: dict, request_service: RequestService, approval_s
         ROLE_L4: (
             "Modul Approval Manager Area (L4)",
             "Review akhir material dengan tampilan PIC Area, validasi standar 40 karakter, "
-            "dan pengesahan rekomendasi terakhir sebagai deskripsi final.",
+            "dan koreksi atau pengesahan deskripsi final untuk template SAP.",
         ),
     }
     role_title, role_desc = role_meta[role]
@@ -5555,7 +5675,7 @@ def render_approval_page(user: dict, request_service: RequestService, approval_s
             recommendation = ""
             current_description = latest_material_description(item_row)
             current_problems = material_description_errors(current_description)
-            needs_recommendation = role in {ROLE_L1, ROLE_L3} and bool(current_problems)
+            needs_recommendation = role in {ROLE_L1, ROLE_L3, ROLE_L4} and bool(current_problems)
             # Common format feedback for both PIC Area and Manager Area.
             if current_problems:
                 st.warning("Deskripsi saat ini belum memenuhi standar: " + " ".join(current_problems))
@@ -5603,26 +5723,22 @@ def render_approval_page(user: dict, request_service: RequestService, approval_s
                     st.caption(f"{len(recommendation)}/{DESCRIPTION_MAX_LENGTH} karakter. "
                                "Kosongkan jika deskripsi saat ini sudah benar.")
             elif role == ROLE_L4:
-                # Same review-field placement as PIC Area, but deliberately read-only.
-                # L4 confirms the latest L1/L3 approved recommendation rather than
-                # overwriting the recommendation stored in Google Sheets.
-                st.text_input(
-                    "Rekomendasi Terakhir untuk Deskripsi Final",
-                    value=current_description,
-                    disabled=True,
-                    help="Diambil dari rekomendasi terakhir yang sudah disetujui PIC Area (L1) "
-                         "atau PIC Persediaan (L3). Manager Area mengesahkan, bukan mengubahnya.",
+                st.text_input("Deskripsi dari approval sebelumnya", value=current_description,
+                              disabled=True)
+                recommendation = st.text_input(
+                    "Koreksi Deskripsi Final" + (" *" if needs_recommendation else " (opsional)"),
+                    key=f"approval_final_recommendation_{selected_request}_{selected_item_no}",
+                    max_chars=DESCRIPTION_MAX_LENGTH,
+                    placeholder="BRAND; NAMA BARANG; PART NUMBER",
+                    help="Kosongkan untuk mengesahkan rekomendasi sebelumnya. Jika diisi, nilai ini menjadi deskripsi final di SAP READY.",
                 )
-                source_level = str(item_row.get('last_recommended_level', '') or '').strip().upper()
-                source = (history_level_title(source_level)
-                          if source_level in LEVEL_ROLE else _site_actor_name(item_row.get('site')))
-                st.caption(
-                    f"Sumber: {source} · {len(current_description)}/{DESCRIPTION_MAX_LENGTH} karakter. "
-                    "Deskripsi di atas akan menjadi Material Description Final setelah disetujui."
-                )
-                if current_problems:
-                    st.error("Deskripsi belum valid; persetujuan final tidak dapat dilakukan. "
-                             "Tolak item dengan alasan koreksi yang diperlukan.")
+                final_preview = _description_part(recommendation) or current_description
+                final_problems = material_description_errors(final_preview)
+                if final_problems:
+                    st.error(" ".join(final_problems))
+                else:
+                    st.success(f"Deskripsi final: {final_preview} ({len(final_preview)}/40 karakter)")
+                st.caption("Setelah approval final, kolom Material Name pada SAP READY mengikuti deskripsi ini secara otomatis.")
 
             note = st.text_area(
                 "Catatan Approver",
@@ -5637,7 +5753,7 @@ def render_approval_page(user: dict, request_service: RequestService, approval_s
             approve_disabled = (st.session_state["approval_processing"]
                                 or (needs_recommendation and not recommendation.strip())
                                 or (bool(recommendation.strip()) and bool(material_description_errors(recommendation)))
-                                or (role == ROLE_L4 and bool(current_problems)))
+                                or (role == ROLE_L4 and bool(material_description_errors(recommendation or current_description))))
             approve_clicked = st.button(
                 "Setujui & finalkan" if role == ROLE_L4 else "Setujui & lanjutkan",
                 type="primary",
@@ -7635,6 +7751,15 @@ def _render_app() -> None:
             if SHEET_ACTIVITY in existing_titles:
                 ensure_sheet_columns(SHEET_ACTIVITY, ACTIVITY_HEADERS)
         st.session_state["worksheets_checked"] = True
+
+    if not st.session_state.get("sap_ready_checked", False) and user.get("role") in {ROLE_L3, ROLE_L4}:
+        try:
+            ensure_sap_ready_sheet()
+            st.session_state["sap_ready_checked"] = True
+        except Exception as exc:
+            st.warning(f"SAP READY belum tersedia: {exc}")
+            if st.button("Coba ulang SAP READY", key="retry_sap_ready"):
+                st.rerun()
 
     current_page = str(st.session_state.get("current_page", PAGE_DASHBOARD))
     if not page_allowed(str(user.get("role", "")), current_page):
