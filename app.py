@@ -170,11 +170,12 @@ SHEET_AUDIT = "Audit Log"
 SHEET_SEQUENCE = "System Sequence"
 SHEET_SAP_READY = "SAP READY"
 SHEET_CODE_MASTER = "Master Kode Material"
+SHEET_CATEGORY = "kategori"
 
 # User-selected visibility; preserve all worksheets and leave unknown tabs untouched.
 VISIBLE_OPERATIONAL_SHEETS = (
     SHEET_SAP_READY, SHEET_REQUESTS, SHEET_USERS,
-    SHEET_DOCUMENTS, SHEET_PROFILE, SHEET_CODE_MASTER,
+    SHEET_DOCUMENTS, SHEET_PROFILE, SHEET_CODE_MASTER, SHEET_CATEGORY,
 )
 HIDDEN_SUPPORT_SHEETS = (
     SHEET_ACTIVITY, SHEET_APPROVALS, SHEET_MATERIAL_GROUP,
@@ -1963,7 +1964,7 @@ def material_result_summary(items: pd.DataFrame) -> list[dict[str, str]]:
         if code == "-":
             code = ""
         if status == STATUS_APPROVED_FINAL:
-            value = code or "Belum terbit - hubungi PIC Persediaan (L3)"
+            value = code or "Approved Final - kode belum terbit; pemulihan oleh PIC Persediaan (L3)"
         elif status == STATUS_REJECTED:
             value = "Ditolak - kode tidak diterbitkan"
         else:
@@ -2541,11 +2542,9 @@ def ensure_sap_ready_sheet() -> None:
                 old_formula = str(existing[1][0]).replace(" ", "")
                 alternate = "," if separator == ";" else ";"
                 current_formulas = {sap_ready_formula(headers, sep).replace(" ", "") for sep in (separator, alternate)}
-                previous_formulas = {sap_ready_formula(headers, sep, enforce_length=length, enforce_no_spaces=no_spaces, require_code=False).replace(" ", "")
-                                     for sep in (separator, alternate) for length in (False, True) for no_spaces in (False, True)}
-                previous_formulas |= {sap_ready_formula(headers, sep, enforce_length=length, enforce_no_spaces=no_spaces, require_code=code, legacy_no_spaces=True).replace(" ", "")
-                                      for sep in (separator, alternate) for length in (False, True)
-                                      for no_spaces in (False, True) for code in (False, True)}
+                previous_formulas = {sap_ready_formula(headers, sep, enforce_length=length, enforce_no_spaces=no_spaces, require_code=code, legacy_no_spaces=legacy).replace(" ", "")
+                                     for sep in (separator, alternate) for length in (False, True)
+                                     for no_spaces in (False, True) for code in (False, True) for legacy in (False, True)}
                 if old_formula not in current_formulas | previous_formulas:
                     raise SheetsServiceError("Formula SAP READY telah diubah; sistem tidak menimpa data manual. Periksa A2.")
                 if ws.row_count < source.row_count:
@@ -2924,6 +2923,93 @@ CODE_SEQUENCE_SEED = {'AA-001-': 2047,
  'FT-003-': 68,
  'GF-009-': 1,
  'GJ-001-': 15}
+# Original Excel kategori A1:L74 (cached values, original row order).
+CATEGORY_SEED_ROWS = [['Sub-Category - CENTRA ',
+  '',
+  '',
+  '',
+  '',
+  '',
+  'Inventory Classification - CENTRA ',
+  '',
+  '',
+  '',
+  'Material Category - CENTRA ',
+  ''],
+ ['Code', 'Category', 'Name', '', '', '', 'Code', 'Name', '', '', 'Code', 'Name'],
+ ['001', 'Umum', 'Kertas', 'F-001-', '', '', 'A', 'Spare Part', '', '', 'A', 'Mechanical'],
+ ['001', 'Sipil', 'Fender', 'H-001-', '', '', 'B', 'Consumable Part', '', '', 'B', 'Electrical'],
+ ['001', 'Mechanical', 'Wirerope', 'A-001-', '', '', 'C', 'Consumable Goods', '', '', 'C', 'Lubrication'],
+ ['001', 'Electrical', 'Card,Drive,PLC', 'B-001-', '', '', 'D', 'Tools', '', '', 'D', 'Filter'],
+ ['001', 'Lubrication', 'Fuel', 'C-001-', '', '', 'E', 'SERVICE', '', '', 'E', 'Tools'],
+ ['001', 'Filter', 'Fuel Filter', 'D-001-', '', '', 'F', 'UNIT', '', '', 'F', 'Umum'],
+ ['001', 'Services', 'Pengelasan', 'G-001-', '', '', 'G', 'ASET', '', '', 'G', 'SERVICE'],
+ ['001', 'ASET', 'Kendaraan, Alat Berat, Aset', 'J-001-', '', '', '', '', '', '', 'G', 'Services'],
+ ['002', 'Umum', 'Meja', 'F-002-', '', '', '', '', '', '', 'H', 'Sipil'],
+ ['002', 'ASET', 'Mesin', 'J-002-', '', '', '', '', '', '', 'H', 'SIPIL'],
+ ['002', 'Lubrication', 'Oil', 'C-002-', '', '', '', '', '', '', 'I', 'UNIT'],
+ ['002', 'Electrical', 'Capasitor,IGBT,Resistor', 'B-002-', '', '', '', '', '', '', 'J', 'ASET'],
+ ['002', 'Mechanical', 'Tyre', 'A-002-', '', '', '', '', '', '', '', ''],
+ ['002', 'Filter', 'Water Filter', 'D-002-', '', '', '', '', '', '', '', ''],
+ ['002', 'Services', 'Tambal, Repair,Ganti Ban', 'G-002-', '', '', '', '', '', '', '', ''],
+ ['002', 'Sipil', 'Anchor', 'H-002-', '', '', '', '', '', '', '', ''],
+ ['003', 'Mechanical', 'Bolt, Nut, Washer, Klem', 'A-003-', '', '', '', '', '', '', '', ''],
+ ['003', 'Sipil', 'Bolard', 'H-003-', '', '', '', '', '', '', '', ''],
+ ['003', 'Lubrication', 'Grease', 'C-003-', '', '', '', '', '', '', '', ''],
+ ['003', 'Filter', 'Air Filter', 'D-003-', '', '', '', '', '', '', '', ''],
+ ['003', 'Umum', 'Komputer', 'F-003-', '', '', '', '', '', '', '', ''],
+ ['003', 'Electrical', 'Relay, Contactor, Timer', 'B-003-', '', '', '', '', '', '', '', ''],
+ ['003', 'Services', 'Sipil', 'G-003-', '', '', '', '', '', '', '', ''],
+ ['004', 'Mechanical', 'Gasket, Seal, Packing', 'A-004-', '', '', '', '', '', '', '', ''],
+ ['004', 'Electrical', 'Generator,Motor', 'B-004-', '', '', '', '', '', '', '', ''],
+ ['004', 'Umum', 'Kursi', 'F-004-', '', '', '', '', '', '', '', ''],
+ ['004', 'Sipil', 'Konstruksi', 'H-004-', '', '', '', '', '', '', '', ''],
+ ['004', 'Filter', 'Oil Filter', 'D-004-', '', '', '', '', '', '', '', ''],
+ ['004', 'Mechanical', 'Repair, Perbaikan, Cleaning Alat Faspel', 'A-004-', '', '', '', '', '', '', '', ''],
+ ['004', 'Lubrication', 'Paint', 'C-004-', '', '', '', '', '', '', '', ''],
+ ['005', 'Electrical', 'Signaling Devices/ Lamp , Beacon , Horn', 'B-005-', '', '', '', '', '', '', '', ''],
+ ['005', 'Lubrication', 'Chemical', 'C-005-', '', '', '', '', '', '', '', ''],
+ ['005', 'Umum', 'Catridge', 'F-005-', '', '', '', '', '', '', '', ''],
+ ['005', 'Services', 'Pengiriman', 'G-005-', '', '', '', '', '', '', '', ''],
+ ['005', 'Mechanical', 'Fabrication,Repair,Calibration', 'A-005-', '', '', '', '', '', '', '', ''],
+ ['006', 'Umum', 'Printer', 'F-006-', '', '', '', '', '', '', '', ''],
+ ['006', 'Services', 'Docking, Repair, Cleaning, Penundaan Kapal', 'G-006-', '', '', '', '', '', '', '', ''],
+ ['006', 'Electrical', 'Cable', 'B-006-', '', '', '', '', '', '', '', ''],
+ ['006', 'Mechanical', 'Gear Box,Sprocket,Coupling,Spie', 'A-006-', '', '', '', '', '', '', '', ''],
+ ['007', 'Mechanical', 'Hose,Pipe', 'A-007-', '', '', '', '', '', '', '', ''],
+ ['007', 'Electrical', 'Inductor, Reactor', 'B-007-', '', '', '', '', '', '', '', ''],
+ ['007', 'Umum', 'ALMARI/BRANGKAS', 'F-007-', '', '', '', '', '', '', '', ''],
+ ['008', 'Umum', 'Seragam', 'F-008-', '', '', '', '', '', '', '', ''],
+ ['008', 'Electrical', 'Measuring/Testing Equipment', 'B-008-', '', '', '', '', '', '', '', ''],
+ ['008', 'Mechanical', 'Pump, Compressor', 'A-008-', '', '', '', '', '', '', '', ''],
+ ['009', 'Electrical', 'Circuit Breaker, MCB , Fuse, Protection Device', 'B-009-', '', '', '', '', '', '', '', ''],
+ ['009', 'Mechanical', 'Radiator', 'A-009-', '', '', '', '', '', '', '', ''],
+ ['009', 'Umum', 'LOGO', 'F-009-', '', '', '', '', '', '', '', ''],
+ ['010', 'Electrical', 'Power Supply', 'B-010-', '', '', '', '', '', '', '', ''],
+ ['010', 'Umum', 'FOOD AND BAVERAGES', 'F-010-', '', '', '', '', '', '', '', ''],
+ ['010', 'Mechanical', 'Valve', 'A-010-', '', '', '', '', '', '', '', ''],
+ ['011', 'Mechanical', 'Brake', 'A-011-', '', '', '', '', '', '', '', ''],
+ ['011', 'Umum', 'PERLENGKAPAN KANTOR', 'F-011-', '', '', '', '', '', '', '', ''],
+ ['011', 'Electrical', 'Sensor,Switch,Button,Joystick', 'B-011-', '', '', '', '', '', '', '', ''],
+ ['012', 'Mechanical', 'Bearing,Roller', 'A-012-', '', '', '', '', '', '', '', ''],
+ ['012', 'Electrical', 'Transformer, Air Conditioner', 'B-012-', '', '', '', '', '', '', '', ''],
+ ['013', 'Electrical', 'Modulator, Charger, Monitor, Camera', 'B-013-', '', '', '', '', '', '', '', ''],
+ ['013', 'Mechanical', 'Belt,Chain', 'A-013-', '', '', '', '', '', '', '', ''],
+ ['014', 'Electrical', 'Power Line, Busbar, Antenna', 'B-014-', '', '', '', '', '', '', '', ''],
+ ['014', 'Mechanical', 'Pad,Rubber', 'A-014-', '', '', '', '', '', '', '', ''],
+ ['015', 'Electrical', 'Battery', 'B-015-', '', '', '', '', '', '', '', ''],
+ ['015', 'Mechanical', 'Overhaul Engine', 'A-015-', '', '', '', '', '', '', '', ''],
+ ['016', 'Mechanical', 'Spring', 'A-016-', '', '', '', '', '', '', '', ''],
+ ['016', 'Electrical', 'Brush', 'B-016-', '', '', '', '', '', '', '', ''],
+ ['', '', '', '', '', '', '', '', '', '', '', ''],
+ ['017', 'Tools', 'Tools', 'E-017-', '', '', '', '', '', '', '', ''],
+ ['', '', '', '', '', '', '', '', '', '', '', ''],
+ ['018', 'Mechanical', 'Pulley, Shaft, Transmisi; Bushing', 'A-018-', '', '', '', '', '', '', '', ''],
+ ['018', 'Electrical', 'Rewinding,Repair,Fabrikasi', 'B-018-', '', '', '', '', '', '', '', ''],
+ ['019', 'Mechanical', 'Twitslock,Pin', 'A-019-', '', '', '', '', '', '', '', ''],
+ ['020', 'UNIT', 'SPREADER', 'I-020-', '', '', '', '', '', '', '', ''],
+ ['021', 'UNIT', 'Kendaraan', 'I-021-', '', '', '', '', '', '', '', '']]
+
 @st.cache_resource(show_spinner=False)
 def _shared_material_code_lock():
     # Streamlit re-executes the script for each session; a cached resource is
@@ -2956,6 +3042,76 @@ def _master_seed_plan(values: list[list[Any]]) -> tuple[int, list[list[Any]]]:
                or (r[0] == "CLASS" and r[3] not in classes)
                or (r[0] == "PREFIX" and r[4] not in counters)]
     return len(values)+1, missing
+
+
+def parse_category_reference(values: list[list[Any]]) -> tuple[dict, dict]:
+    # Excel MATCH(...,0) uses the first exact, case-insensitive name match.
+    def padded(row):
+        return [str(v if v is not None else "").strip() for v in (list(row) + [""] * 12)[:12]]
+    if len(values) < 3:
+        raise ValueError("Sheet kategori kosong atau belum lengkap.")
+    header = padded(values[1])
+    if (header[0:3] != ["Code", "Category", "Name"] or header[6:8] != ["Code", "Name"]
+            or header[10:12] != ["Code", "Name"]):
+        raise ValueError("Header sheet kategori tidak sesuai Excel asli (A:C, G:H, K:L).")
+    subcategories, classes, category_codes = {}, {}, {}
+    data = [padded(row) for row in values[2:]]
+    for row in data:
+        if row[10] or row[11]:
+            if not re.fullmatch(r"[A-Z]", row[10]) or not row[11]:
+                raise ValueError("Material Category pada kolom K:L tidak valid.")
+            key = row[11].casefold()
+            if key in category_codes and category_codes[key] != row[10]:
+                raise ValueError(f"Material Category memiliki kode berbeda: {row[11]}")
+            category_codes[key] = row[10]
+    for n, row in enumerate(data, 3):
+        if any(row[:4]):
+            code, category, name, suffix = row[:4]
+            letter = category_codes.get(category.casefold(), "")
+            if not (code.isdigit() and len(code) <= 3 and letter and name and suffix == f"{letter}-{int(code):03d}-"):
+                raise ValueError(f"Sub Category tidak valid pada sheet kategori baris {n} (A:D).")
+            subcategories.setdefault(name.casefold(), suffix)
+        if row[6] or row[7]:
+            if not re.fullmatch(r"[A-Z]", row[6]) or not row[7]:
+                raise ValueError(f"Inventory Classification tidak valid pada baris {n} (G:H).")
+            if any(k.casefold() == row[7].casefold() for k in classes):
+                raise ValueError(f"Inventory Classification ganda: {row[7]}")
+            classes[row[7]] = row[6]
+    if not subcategories or not classes or not category_codes:
+        raise ValueError("Referensi kategori belum lengkap.")
+    return subcategories, classes
+
+
+def ensure_category_reference() -> None:
+    # Seed only a truly empty worksheet. Never replace live edits or reset counters.
+    with _MATERIAL_CODE_LOCK:
+        book = get_spreadsheet()
+        try:
+            ws = _google_retry(lambda: book.worksheet(SHEET_CATEGORY))
+        except gspread.WorksheetNotFound:
+            try:
+                ws = book.add_worksheet(title=SHEET_CATEGORY, rows=1000, cols=12)
+            except Exception:
+                ws = _google_retry(lambda: book.worksheet(SHEET_CATEGORY))
+            clear_sheet_metadata_cache()
+        values = _google_retry(lambda: ws.get_all_values())
+        if not any(str(v).strip() for row in values for v in row):
+            if ws.row_count < len(CATEGORY_SEED_ROWS) or ws.col_count < 12:
+                _google_retry(lambda: ws.resize(rows=max(ws.row_count, len(CATEGORY_SEED_ROWS)), cols=max(ws.col_count, 12)))
+            _google_retry(lambda: ws.update(range_name=f"A1:L{len(CATEGORY_SEED_ROWS)}", values=CATEGORY_SEED_ROWS, value_input_option="RAW"))
+            clear_data_cache(SHEET_CATEGORY)
+            clear_header_cache()
+            values = _google_retry(lambda: ws.get_all_values())
+        parse_category_reference(values)
+
+
+def code_master_with_live_category(values: list[list[Any]], category_values: list[list[Any]]) -> tuple:
+    groups, _, counters = parse_code_master(values)
+    subcategories, classes = parse_category_reference(category_values)
+    # GROUP rows represent Excel mtl grup: Material Group -> Matl Grp Desc.
+    # Their legacy prefix is deliberately ignored: kategori C:D is authoritative.
+    resolved = {key: (name, subcategories.get(name.casefold(), "")) for key, (name, _) in groups.items()}
+    return resolved, classes, counters
 
 
 def ensure_material_code_master() -> None:
@@ -3016,10 +3172,11 @@ def resolve_material_prefix(group: Any, classification: str, master: tuple) -> t
     key = material_group_key(group)
     sub, suffix = groups.get(key, ("", ""))
     if not re.fullmatch(r"[A-Z]-[0-9]{3}-", suffix):
-        raise ValueError(f"Material Group {key or group} belum memiliki mapping Sub Category yang valid. Hubungi PIC untuk melengkapi Master Kode Material.")
-    if classification not in classes:
+        raise ValueError(f"Material Group {key or group} belum memiliki mapping Sub Category yang valid. Cocokkan nama GROUP di Master Kode Material dengan kolom C:D sheet kategori.")
+    class_name = next((name for name in classes if name.casefold() == str(classification).strip().casefold()), None)
+    if class_name is None:
         raise ValueError("Pilih Inventory Classification yang valid.")
-    prefix = classes[classification] + suffix
+    prefix = classes[class_name] + suffix
     if prefix not in counters:
         raise ValueError(f"Prefix {prefix} belum memiliki nomor awal terverifikasi. PIC perlu menambahkan baris PREFIX dan last_number yang sesuai master SAP.")
     return sub, prefix
@@ -3036,7 +3193,11 @@ def material_next_number(prefix: str, master: tuple, existing_codes: Iterable[An
 
 def read_material_code_master() -> tuple:
     ensure_material_code_master()
-    return parse_code_master(_google_retry(lambda: get_worksheet(SHEET_CODE_MASTER).get_all_values()))
+    ensure_category_reference()
+    book = get_spreadsheet()
+    return code_master_with_live_category(
+        _google_retry(lambda: book.worksheet(SHEET_CODE_MASTER).get_all_values()),
+        _google_retry(lambda: book.worksheet(SHEET_CATEGORY).get_all_values()))
 
 def _cell_update(sheet_id: int, row_no: int, column_no: int, value: Any) -> dict:
     # Sheets API row/column indexes are zero-based; use typed RAW values.
@@ -3067,7 +3228,10 @@ def commit_material_final(request_id: str, item_no: Any, user: dict, classificat
         raise ValueError("Item sudah berubah status. Refresh sebelum melanjutkan.")
     if historical and str(cell(row, "Kode Material SAP")).strip():
         raise ValueError("Item sudah memiliki kode material. Kode lama tidak boleh ditimpa.")
-    master = parse_code_master(_google_retry(lambda: seq_ws.get_all_values()))
+    ensure_category_reference()
+    master = code_master_with_live_category(
+        _google_retry(lambda: seq_ws.get_all_values()),
+        _google_retry(lambda: book.worksheet(SHEET_CATEGORY).get_all_values()))
     sub, prefix = resolve_material_prefix(cell(row, "material_group"), classification, master)
     number = material_next_number(prefix, master, (cell(r, "Kode Material SAP") for r in values[1:]))
     code = f"{prefix}{number:05d}"
@@ -3135,23 +3299,45 @@ def issue_historical_material_code(request_id: str, item_no: Any, user: dict, cl
 def render_historical_code_recovery(user: dict, request_service: RequestService) -> None:
     if normalize_role(user.get("role", "")) != ROLE_L3:
         return
-    with st.expander("Pemulihan Kode Material Pengajuan Lama", expanded=False):
-        st.caption("Khusus Approved Final yang belum punya kode. Pastikan item belum memiliki kode di SAP/CENTRA sebelum menerbitkan kode baru.")
-        items = request_service.get_scoped_items(user)
-        if items.empty:
-            st.info("Belum ada permohonan.")
-            return
-        eligible = items[(items["status"].map(canonical_status) == STATUS_APPROVED_FINAL) &
-                         (items["kode_material_sap"].map(_description_part) == "")]
-        if eligible.empty:
-            st.info("Tidak ada pengajuan final yang belum memiliki kode material.")
-            return
+    items = request_service.get_scoped_items(user, fresh=True)
+    if items.empty:
+        return
+    eligible = items[(items["status"].map(canonical_status) == STATUS_APPROVED_FINAL) &
+                     (items["kode_material_sap"].map(_description_part) == "")]
+    if eligible.empty:
+        return
+    with st.expander(f"Pemulihan Kode Material Pengajuan Lama ({len(eligible)} item belum berkode)", expanded=True):
+        st.warning(f"{len(eligible)} item telah Approved Final tetapi belum memiliki Kode Material SAP. Item ini belum dapat masuk SAP READY.")
+        st.caption("Tidak perlu mengulang approval. Verifikasi klasifikasi, nomor terakhir, dan keberadaan kode di SAP/CENTRA sebelum penerbitan.")
         records = eligible.to_dict("records")
         options = {f'{r["request_id"]} / Item {r["item_no"]} / {r.get("material_description_final", "")}': r for r in records}
         selected = st.selectbox("Pilih item historis", list(options), key="historic_code_item")
         item = options[selected]
         try:
             master = read_material_code_master()
+            diagnostics = []
+            for row in records:
+                group = material_group_key(row.get("material_group"))
+                suffix = master[0].get(group, ("", ""))[1]
+                available = [name for name, letter in master[1].items() if letter + suffix in master[2]]
+                issues = material_description_errors(final_material_description(row))
+                missing = [label for field, label in SAP_REQUIRED_FIELDS if not _description_part(row.get(field, ""))]
+                if missing:
+                    issues.append("Atribut belum lengkap: " + ", ".join(missing))
+                if not available:
+                    issues.append("Mapping kategori/prefix belum tersedia")
+                stored_class = _description_part(row.get("inventory_classification", ""))
+                if not issues:
+                    issues.append("Verifikasi PIC" if stored_class in available else "Pilih Inventory Classification")
+                diagnostics.append({"Request ID": row.get("request_id"), "Item": row.get("item_no"),
+                                    "Material Group": row.get("material_group"), "Deskripsi Final": final_material_description(row),
+                                    "Tindakan": "; ".join(issues)})
+            st.dataframe(pd.DataFrame(diagnostics), hide_index=True, use_container_width=True)
+            problems = material_description_errors(final_material_description(item))
+            missing = [label for field, label in SAP_REQUIRED_FIELDS if not _description_part(item.get(field, ""))]
+            if problems or missing:
+                st.error("Item belum dapat diterbitkan: " + " ".join(problems) + (" Atribut belum lengkap: " + ", ".join(missing) if missing else ""))
+                return
             classes = [c for c in master[1] if master[1][c] + master[0].get(material_group_key(item.get("material_group")), ("", ""))[1] in master[2]]
             if not classes:
                 st.warning("Mapping kategori atau nomor awal belum tersedia untuk Material Group item ini.")
@@ -8513,27 +8699,28 @@ def _render_app() -> None:
                 ensure_sheet_columns(SHEET_ACTIVITY, ACTIVITY_HEADERS)
         st.session_state["worksheets_checked_material_code_v1"] = True
 
-    if not st.session_state.get("material_code_master_checked_v4_no_urut", False):
+    if not st.session_state.get("material_code_master_checked_v5_live_category", False):
         try:
             ensure_material_code_master()
-            st.session_state["material_code_master_checked_v4_no_urut"] = True
+            ensure_category_reference()
+            st.session_state["material_code_master_checked_v5_live_category"] = True
         except Exception as exc:
-            st.warning(f"Master Kode Material belum siap: {exc}")
+            st.warning(f"Master Kode Material / kategori belum siap: {exc}")
             if st.button("Sinkronisasi Master Kode Material", key="retry_material_code_master"):
                 st.rerun()
-    if not st.session_state.get("sap_ready_material_code_checked_v3", False) and user.get("role") in {ROLE_L3, ROLE_L4}:
+    if not st.session_state.get("sap_ready_material_code_checked_v4", False):
         try:
             ensure_sap_ready_sheet()
-            st.session_state["sap_ready_material_code_checked_v3"] = True
+            st.session_state["sap_ready_material_code_checked_v4"] = True
         except Exception as exc:
             st.warning(f"SAP READY belum tersedia: {exc}")
             if st.button("Coba ulang SAP READY", key="retry_sap_ready"):
                 st.rerun()
 
-    if not st.session_state.get("operational_sheet_visibility_checked_material_code_v1", False):
+    if not st.session_state.get("operational_sheet_visibility_checked_material_code_v2_category", False):
         try:
             ensure_operational_sheet_visibility()
-            st.session_state["operational_sheet_visibility_checked_material_code_v1"] = True
+            st.session_state["operational_sheet_visibility_checked_material_code_v2_category"] = True
         except Exception as exc:
             st.warning(f"Tampilan worksheet belum dapat disederhanakan: {exc}")
             if st.button("Coba ulang pengaturan worksheet", key="retry_sheet_visibility"):
