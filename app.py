@@ -1146,7 +1146,11 @@ def _google_retry(operation, attempts: int = 4):
             last_exc = exc
             if not _is_transient_google_error(exc) or attempt >= attempts - 1:
                 raise
-            time.sleep(0.7 * (2 ** attempt))
+            if _google_error_status(exc) == 429 or "quota exceeded" in str(exc).lower():
+                # Short retries (0.7s) kept hitting the same per-minute quota window.
+                time.sleep(min(32.0, 4.0 * (2 ** attempt)) + (uuid.uuid4().int % 1000) / 1000)
+            else:
+                time.sleep(0.7 * (2 ** attempt))
     if last_exc is not None:
         raise last_exc
 
@@ -2549,8 +2553,8 @@ def ensure_sap_ready_sheet() -> None:
     """Initialize a dedicated worksheet without touching the legacy TEMPLATE."""
     with _SAP_SETUP_LOCK:
         book = get_spreadsheet()
-        source = _google_retry(lambda: book.worksheet(SHEET_REQUESTS))
-        headers = _google_retry(lambda: source.row_values(1))
+        source = get_worksheet(SHEET_REQUESTS)
+        headers = get_headers(SHEET_REQUESTS)
         metadata = _google_retry(lambda: book.fetch_sheet_metadata(params={"fields": "properties(locale)"}))
         locale = str(metadata.get("properties", {}).get("locale", "en_US")).lower()
         # Comma-decimal locales use semicolons between function arguments.
@@ -3173,7 +3177,7 @@ def ensure_material_code_master() -> None:
             if remaining:
                 raise SheetsServiceError("Master Kode Material belum terisi lengkap. Coba sinkronisasi ulang.")
         # Do not mark setup successful until the sheet can be parsed.
-        parse_code_master(_google_retry(lambda: ws.get_all_values()) if not rows else verified)
+        parse_code_master(values if not rows else verified)
 
 
 def parse_code_master(values: list[list[Any]]) -> tuple[dict, dict, dict]:
@@ -3232,13 +3236,51 @@ def material_next_number(prefix: str, master: tuple, existing_codes: Iterable[An
         raise ValueError(f"Nomor urut 5 digit untuk {prefix} sudah habis. Hubungi admin.")
     return last + 1
 
-def read_material_code_master() -> tuple:
-    ensure_material_code_master()
-    ensure_category_reference()
-    book = get_spreadsheet()
-    return code_master_with_live_category(
-        _google_retry(lambda: book.worksheet(SHEET_CODE_MASTER).get_all_values()),
-        _google_retry(lambda: book.worksheet(SHEET_CATEGORY).get_all_values()))
+def _batch_sheet_values(names: list[str], header_only: set[str] | None = None) -> list[list[list[Any]]]:
+    # One values.batchGet HTTP request regardless of number of ranges.
+    ranges = ["'" + name.replace("'", "''") + "'" + ("!1:1" if name in (header_only or set()) else "") for name in names]
+    result = _google_retry(lambda: get_spreadsheet().values_batch_get(ranges, params={"valueRenderOption": "FORMATTED_VALUE"}))
+    entries = result.get("valueRanges", [])
+    if len(entries) != len(names):
+        raise SheetsServiceError("Pembacaan batch Google Sheets tidak lengkap.")
+    return [entry.get("values", []) for entry in entries]
+
+
+@st.cache_data(ttl=90, show_spinner=False)
+def _cached_material_code_master() -> tuple:
+    return code_master_with_live_category(*_batch_sheet_values([SHEET_CODE_MASTER, SHEET_CATEGORY]))
+
+
+def read_material_code_master(fresh: bool = False) -> tuple:
+    if fresh:
+        return code_master_with_live_category(*_batch_sheet_values([SHEET_CODE_MASTER, SHEET_CATEGORY]))
+    return _cached_material_code_master()
+
+
+def _historical_batch_context() -> dict:
+    names = [SHEET_REQUESTS, SHEET_CODE_MASTER, SHEET_CATEGORY, SHEET_AUDIT]
+    values, sequences, categories, audit = _batch_sheet_values(names, {SHEET_AUDIT})
+    if not values or not audit:
+        raise SheetsServiceError("Header Data Permohonan atau Audit Log belum siap.")
+    return {"book": get_spreadsheet(), "source": get_worksheet(SHEET_REQUESTS),
+            "seq_ws": get_worksheet(SHEET_CODE_MASTER), "history_ws": get_worksheet(SHEET_AUDIT),
+            "values": values, "master": code_master_with_live_category(sequences, categories),
+            "history_headers": audit[0], "requests": [], "issued": []}
+
+
+def _flush_historical_batch(context: dict) -> None:
+    if not context["requests"]:
+        return
+    # Never retry an ambiguous write that also appends audit records.
+    try:
+        context["book"].batch_update({"requests": context["requests"]})
+    except Exception as exc:
+        raise SheetsServiceError("Penyimpanan batch belum terkonfirmasi. Muat ulang dan periksa kode yang telah tersimpan sebelum mencoba lagi.") from exc
+    finally:
+        for name in (SHEET_REQUESTS, SHEET_AUDIT, SHEET_CODE_MASTER, SHEET_SAP_READY):
+            clear_data_cache(name)
+        _cached_material_code_master.clear()
+
 
 def _cell_update(sheet_id: int, row_no: int, column_no: int, value: Any) -> dict:
     # Sheets API row/column indexes are zero-based; use typed RAW values.
@@ -3246,14 +3288,25 @@ def _cell_update(sheet_id: int, row_no: int, column_no: int, value: Any) -> dict
     return {"updateCells": {"start": {"sheetId": sheet_id, "rowIndex": row_no-1, "columnIndex": column_no-1},
                             "rows": [{"values": [{"userEnteredValue": raw}]}], "fields": "userEnteredValue"}}
 
-def commit_material_final(request_id: str, item_no: Any, user: dict, classification: str, updates: dict, history: dict, *, historical: bool = False, automatic_recovery: bool = False, verified_existing_code: str = "", reuse_verified_local: bool = False) -> str:
+def commit_material_final(request_id: str, item_no: Any, user: dict, classification: str, updates: dict, history: dict, *, historical: bool = False, automatic_recovery: bool = False, verified_existing_code: str = "", reuse_verified_local: bool = False, batch_context: dict | None = None) -> str:
     # Caller holds the process-wide lock. Request, sequence and approval event
     # commit in ONE Google Sheets batch (all-or-nothing). Do not retry an ambiguous append.
-    book = get_spreadsheet()
-    source = _google_retry(lambda: book.worksheet(SHEET_REQUESTS))
-    seq_ws = _google_retry(lambda: book.worksheet(SHEET_CODE_MASTER))
-    history_ws = _google_retry(lambda: book.worksheet(SHEET_AUDIT if historical else SHEET_APPROVALS))
-    values = _google_retry(lambda: source.get_all_values())
+    if batch_context is not None:
+        if not historical:
+            raise ValueError("Batch context hanya untuk pemulihan historis.")
+        book, source, seq_ws, history_ws = (batch_context[k] for k in ("book", "source", "seq_ws", "history_ws"))
+        values = batch_context["values"]
+        master = batch_context["master"]
+        history_headers = batch_context["history_headers"]
+    else:
+        book = get_spreadsheet()
+        history_name = SHEET_AUDIT if historical else SHEET_APPROVALS
+        source, seq_ws, history_ws = (get_worksheet(n) for n in (SHEET_REQUESTS, SHEET_CODE_MASTER, history_name))
+        values, sequences, categories, history_values = _batch_sheet_values([SHEET_REQUESTS, SHEET_CODE_MASTER, SHEET_CATEGORY, history_name], {history_name})
+        if not values or not history_values:
+            raise SheetsServiceError("Header permohonan atau riwayat belum siap.")
+        master = code_master_with_live_category(sequences, categories)
+        history_headers = history_values[0]
     lookup = _header_lookup(values[0])
     def cell(row, name):
         i = lookup[normalize_header(name)] - 1
@@ -3269,10 +3322,6 @@ def commit_material_final(request_id: str, item_no: Any, user: dict, classificat
         raise ValueError("Item sudah berubah status. Refresh sebelum melanjutkan.")
     if historical and material_code_value(cell(row, "Kode Material SAP")):
         raise ValueError("Item sudah memiliki kode material. Kode lama tidak boleh ditimpa.")
-    ensure_category_reference()
-    master = code_master_with_live_category(
-        _google_retry(lambda: seq_ws.get_all_values()),
-        _google_retry(lambda: book.worksheet(SHEET_CATEGORY).get_all_values()))
     classification = canonical_material_classification(classification, master[1])
     sub, prefix = resolve_material_prefix(cell(row, "material_group"), classification, master)
     # A historic item can be linked to an already-issued SAP code only after
@@ -3340,7 +3389,6 @@ def commit_material_final(request_id: str, item_no: Any, user: dict, classificat
     requests = [_cell_update(source.id, row_no, lookup[normalize_header(k)], v) for k,v in updates.items()]
     requests.append(_cell_update(seq_ws.id, master[2][prefix][1], 6,
                     max(master[2][prefix][0], CODE_SEQUENCE_SEED.get(prefix, 0), number)))
-    history_headers = _google_retry(lambda: history_ws.row_values(1))
     if historical:
         history = {"timestamp": iso_now(), "username": user.get("username", ""),
                    "role": user.get("role", ""), "activity": "MATERIAL_CODE_BACKFILL",
@@ -3349,6 +3397,17 @@ def commit_material_final(request_id: str, item_no: Any, user: dict, classificat
     requests.append({"appendCells": {"sheetId": history_ws.id,
                        "rows": [{"values": [{"userEnteredValue": {"stringValue": str(normalized.get(normalize_header(h), ""))}} for h in history_headers]}],
                        "fields": "userEnteredValue"}})
+    if batch_context is not None:
+        # Update the in-memory snapshot, so subsequent items see prior allocations
+        # and can reuse a verified identical material without another API read.
+        new_row = list(row) + [""] * max(0, len(values[0]) - len(row))
+        for k, v in updates.items():
+            new_row[lookup[normalize_header(k)] - 1] = str(v if v is not None else "")
+        values[row_no - 1] = new_row
+        previous, sequence_row = master[2][prefix]
+        master[2][prefix] = (max(previous, CODE_SEQUENCE_SEED.get(prefix, 0), number), sequence_row)
+        batch_context["requests"].extend(requests)
+        return code
     try:
         book.batch_update({"requests": requests})
     except Exception as exc:
@@ -3363,6 +3422,7 @@ def commit_material_final(request_id: str, item_no: Any, user: dict, classificat
     finally:
         for name in (SHEET_REQUESTS, SHEET_APPROVALS, SHEET_AUDIT, SHEET_CODE_MASTER, SHEET_SAP_READY):
             clear_data_cache(name)
+        _cached_material_code_master.clear()
     return code
 
 def issue_historical_material_code(request_id: str, item_no: Any, user: dict, classification: str, verified_existing_code: str = "", reuse_verified_local: bool = False) -> str:
@@ -3386,7 +3446,7 @@ def issue_historical_material_code(request_id: str, item_no: Any, user: dict, cl
             raise ValueError("Atribut SAP belum lengkap: " + ", ".join(missing))
         ensure_sheet_columns(SHEET_REQUESTS, REQUEST_HEADERS)
         ensure_sheet_columns(SHEET_AUDIT, AUDIT_HEADERS)
-        resolve_material_prefix(item.get("material_group"), classification, read_material_code_master())
+        resolve_material_prefix(item.get("material_group"), classification, read_material_code_master(fresh=True))
         ensure_sap_ready_sheet()
         return commit_material_final(request_id, item_no, account, classification,
                                      {"material_description_final": final, "material_description_current": final}, {}, historical=True,
@@ -3477,10 +3537,11 @@ def sync_complete_final_material_codes(user: dict, service: RequestService) -> d
         result = {"issued": [], "blocked": []}
         if eligible.empty:
             return result
-        master = read_material_code_master()
         ensure_sheet_columns(SHEET_REQUESTS, REQUEST_HEADERS)
         ensure_sheet_columns(SHEET_AUDIT, AUDIT_HEADERS)
         ensure_sap_ready_sheet()
+        context = _historical_batch_context()
+        master = context["master"]
         records = all_items.to_dict("records")
         for item in eligible.to_dict("records"):
             rid, ino = str(item.get("request_id", "")), item.get("item_no", "")
@@ -3490,17 +3551,18 @@ def sync_complete_final_material_codes(user: dict, service: RequestService) -> d
                 result["blocked"].append((label, "; ".join(issues)))
                 continue
             try:
-                _assert_area_access(account, item)
+                # Scope was determined using freshly read account above.
                 final = final_material_description(item)
                 code = commit_material_final(rid, ino, account, cls,
                         {"material_description_final": final, "material_description_current": final},
-                        {}, historical=True, automatic_recovery=True)
+                        {}, historical=True, automatic_recovery=True, batch_context=context)
                 result["issued"].append((label, code))
             except Exception as exc:
                 result["blocked"].append((label, str(exc)))
                 # An uncertain remote write must not be followed by more allocations.
                 if isinstance(exc, SheetsServiceError):
-                    break
+                    raise
+        _flush_historical_batch(context)
         return result
 
 
@@ -3523,8 +3585,46 @@ def render_final_code_sync(user: dict, request_service: RequestService) -> None:
             st.caption("Item yang belum lengkap tetap tampil di SAP READY. Klasifikasi yang belum tersedia harus diverifikasi L3; kode tidak dibuat dengan tebakan.")
     if st.button("Sinkronkan kode material final", key="sync_final_codes_button"):
         st.session_state.pop(key, None)
-        clear_data_cache()
+        clear_data_cache(SHEET_REQUESTS)
+        _cached_material_code_master.clear()
         st.rerun()
+
+
+def issue_historical_material_codes_batch(selected: list[dict], user: dict, reuse: bool = False) -> list[dict]:
+    with _MATERIAL_CODE_LOCK:
+        account = get_user(str(user.get("username", "")), fresh=True)
+        if not account or normalize_role(account.get("role", "")) != ROLE_L3:
+            raise PermissionError("Penerbitan batch hanya untuk PIC Persediaan (L3).")
+        ensure_sheet_columns(SHEET_REQUESTS, REQUEST_HEADERS)
+        ensure_sheet_columns(SHEET_AUDIT, AUDIT_HEADERS)
+        ensure_sap_ready_sheet()
+        items = RequestService().get_items_df(fresh=True)
+        context = _historical_batch_context()
+        outcomes = []
+        for row in selected:
+            rid, ino = str(row["Request ID"]), str(row["Item No"])
+            try:
+                match = items[(items["request_id"].astype(str) == rid) & (items["item_no"].astype(str) == ino)]
+                if len(match) != 1:
+                    raise ValueError("Item tidak ditemukan atau tidak unik.")
+                item = match.iloc[0].to_dict()
+                if canonical_status(item.get("status")) != STATUS_APPROVED_FINAL or material_code_value(item.get("kode_material_sap")):
+                    raise ValueError("Item bukan final tanpa kode; muat ulang daftar.")
+                final = final_material_description(item)
+                errors = material_description_errors(final)
+                if errors:
+                    raise ValueError("Deskripsi final tidak valid: " + " ".join(errors))
+                missing = [label for field, label in SAP_REQUIRED_FIELDS if not _description_part(item.get(field, "")) or _description_part(item.get(field, "")) == "-"]
+                if missing:
+                    raise ValueError("Atribut SAP belum lengkap: " + ", ".join(missing))
+                code = commit_material_final(rid, ino, account, row["Classification"],
+                    {"material_description_final": final, "material_description_current": final}, {}, historical=True,
+                    verified_existing_code=row.get("Kode SAP Existing", ""), reuse_verified_local=reuse, batch_context=context)
+                outcomes.append({"Request ID": rid, "Item No": ino, "Hasil": code, "Status": "Berhasil"})
+            except ValueError as exc:
+                outcomes.append({"Request ID": rid, "Item No": ino, "Hasil": str(exc), "Status": "Belum berhasil"})
+        _flush_historical_batch(context)
+        return outcomes
 
 
 def render_batch_historical_material_codes(user: dict, service: RequestService) -> None:
@@ -3534,7 +3634,7 @@ def render_batch_historical_material_codes(user: dict, service: RequestService) 
         st.caption("Hanya pengajuan Approved Final tanpa kode. Centang item yang telah diperiksa, isi klasifikasi sesuai SAP/CENTRA. Untuk material yang telah terdaftar, masukkan kode existing; jangan buat kode baru.")
         try:
             master = read_material_code_master()
-            items = service.get_scoped_items(user, fresh=True)
+            items = service.get_scoped_items(user)
             pending = items[(items["status"].map(canonical_status) == STATUS_APPROVED_FINAL) & (items["kode_material_sap"].map(material_code_value) == "")]
             if pending.empty:
                 st.success("Seluruh pengajuan final sudah memiliki kode material.")
@@ -3563,16 +3663,7 @@ def render_batch_historical_material_codes(user: dict, service: RequestService) 
             reuse = st.checkbox("Gunakan kode yang sama untuk item identik (brand, nama, part number, type, group, UOM, dan deskripsi final) setelah saya verifikasi.", key="batch_reuse_local_csv_v3")
             verified = st.checkbox("Saya telah memverifikasi klasifikasi, kesesuaian Material Group, kode existing dan nomor terakhir SAP/CENTRA untuk setiap item terpilih. Item tanpa kode existing benar-benar baru atau merupakan item identik yang saya izinkan untuk memakai kode lokal yang sama.", key="batch_material_verify_csv_v3")
             if st.button("Simpan / terbitkan kode untuk item terpilih", disabled=not selected or not verified, key="batch_material_issue_v2"):
-                outcomes = []
-                for row in selected:
-                    rid, ino = row["Request ID"], row["Item No"]
-                    try:
-                        code = issue_historical_material_code(rid, ino, user, row["Classification"], row["Kode SAP Existing"], reuse_verified_local=reuse)
-                        outcomes.append({"Request ID": rid, "Item No": ino, "Hasil": code, "Status": "Berhasil"})
-                    except Exception as exc:
-                        outcomes.append({"Request ID": rid, "Item No": ino, "Hasil": str(exc), "Status": "Belum berhasil"})
-                        if isinstance(exc, SheetsServiceError):
-                            break
+                outcomes = issue_historical_material_codes_batch(selected, user, reuse)
                 st.session_state["batch_material_outcomes_v2"] = outcomes
                 st.session_state.pop("final_code_reconciliation_v1", None)
                 st.session_state.pop("final_code_reconciliation_v3_csv", None)
@@ -3584,7 +3675,7 @@ def render_batch_historical_material_codes(user: dict, service: RequestService) 
 def render_historical_code_recovery(user: dict, request_service: RequestService) -> None:
     if normalize_role(user.get("role", "")) != ROLE_L3:
         return
-    items = request_service.get_scoped_items(user, fresh=True)
+    items = request_service.get_scoped_items(user)
     if items.empty:
         return
     eligible = items[(items["status"].map(canonical_status) == STATUS_APPROVED_FINAL) &
@@ -3812,7 +3903,7 @@ class ApprovalService:
         sub, prefix = "", ""
         if role in {ROLE_L3, ROLE_L4}:
             ensure_sheet_columns(SHEET_REQUESTS, REQUEST_HEADERS)
-            sub, prefix = resolve_material_prefix(item.get("material_group"), classification, read_material_code_master())
+            sub, prefix = resolve_material_prefix(item.get("material_group"), classification, read_material_code_master(fresh=True))
         next_status = NEXT_STATUS[current_status]
         timestamp = iso_now()
         current_description = latest_material_description(item)
