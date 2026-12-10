@@ -2458,7 +2458,7 @@ SAP_REQUIRED_FIELDS = [
 _SAP_SETUP_LOCK = threading.Lock()
 
 
-def sap_ready_formula(headers: list[str], separator: str = ",", *, enforce_length: bool = True, enforce_no_spaces: bool = True, require_code: bool = True, legacy_no_spaces: bool = False, show_incomplete: bool = True) -> str:
+def sap_ready_formula(headers: list[str], separator: str = ",", *, enforce_length: bool = True, enforce_no_spaces: bool = True, require_code: bool = True, legacy_no_spaces: bool = False, show_incomplete: bool = True, restore_components: bool = True) -> str:
     """A single spill formula projects approved rows from the source of truth."""
     lookup = _header_lookup(headers)
     def col(field: str) -> str:
@@ -2481,6 +2481,14 @@ def sap_ready_formula(headers: list[str], separator: str = ",", *, enforce_lengt
         # latest stored value for review; never claim a fallback is SAP-ready.
         current = as_text("material_description_current")
         original = as_text("material_description_original")
+        if restore_components:
+            # Legacy submissions may have stored only the three separate fields.
+            # Keep the original whitespace; flag rather than silently alter it.
+            brand, name, part = (as_text(k) for k in ("brand", "material_name", "part_number"))
+            joined = brand + '&";"&' + name + '&";"&' + part
+            any_component = '(' + '+'.join(fn("LEN", v) for v in (brand, name, part)) + ')>0'
+            original = fn("IF", fn("LEN", fn("TRIM", original)) + ">0", original,
+                          fn("IF", any_component, joined, '""'))
         final = fn("IF", fn("LEN", fn("TRIM", stored_final)) + ">0", stored_final,
                    fn("IF", fn("LEN", fn("TRIM", current)) + ">0", current, original))
     loc = as_text("storage_location")
@@ -2568,6 +2576,7 @@ def ensure_sap_ready_sheet() -> None:
                 previous_formulas = {sap_ready_formula(headers, sep, enforce_length=length, enforce_no_spaces=no_spaces, require_code=code, legacy_no_spaces=legacy, show_incomplete=False).replace(" ", "")
                                      for sep in (separator, alternate) for length in (False, True)
                                      for no_spaces in (False, True) for code in (False, True) for legacy in (False, True)}
+                previous_formulas |= {sap_ready_formula(headers, sep, restore_components=False).replace(" ", "") for sep in (separator, alternate)}
                 if old_formula not in current_formulas | previous_formulas:
                     raise SheetsServiceError("Formula SAP READY telah diubah; sistem tidak menimpa data manual. Periksa A2.")
                 if ws.row_count < source.row_count:
@@ -3237,7 +3246,7 @@ def _cell_update(sheet_id: int, row_no: int, column_no: int, value: Any) -> dict
     return {"updateCells": {"start": {"sheetId": sheet_id, "rowIndex": row_no-1, "columnIndex": column_no-1},
                             "rows": [{"values": [{"userEnteredValue": raw}]}], "fields": "userEnteredValue"}}
 
-def commit_material_final(request_id: str, item_no: Any, user: dict, classification: str, updates: dict, history: dict, *, historical: bool = False, automatic_recovery: bool = False) -> str:
+def commit_material_final(request_id: str, item_no: Any, user: dict, classification: str, updates: dict, history: dict, *, historical: bool = False, automatic_recovery: bool = False, verified_existing_code: str = "") -> str:
     # Caller holds the process-wide lock. Request, sequence and approval event
     # commit in ONE Google Sheets batch (all-or-nothing). Do not retry an ambiguous append.
     book = get_spreadsheet()
@@ -3266,22 +3275,58 @@ def commit_material_final(request_id: str, item_no: Any, user: dict, classificat
         _google_retry(lambda: book.worksheet(SHEET_CATEGORY).get_all_values()))
     classification = canonical_material_classification(classification, master[1])
     sub, prefix = resolve_material_prefix(cell(row, "material_group"), classification, master)
-    number = material_next_number(prefix, master, (cell(r, "Kode Material SAP") for r in values[1:]))
-    code = f"{prefix}{number:05d}"
+    # A historic item can be linked to an already-issued SAP code only after
+    # explicit PIC verification. Never allocate a replacement for a known code.
+    verified_existing_code = material_code_value(verified_existing_code).upper()
+    if verified_existing_code:
+        if not historical or not re.fullmatch(re.escape(prefix) + r"[0-9]{5,6}", verified_existing_code):
+            raise ValueError(f"Kode SAP existing harus sesuai prefix {prefix} dan memiliki 5/6 digit nomor urut.")
+        code = verified_existing_code
+        number = int(code[len(prefix):])
+        if number <= 0:
+            raise ValueError("Nomor urut kode existing harus lebih besar dari nol.")
+        # Treat zero-padded five/six-digit representations as the same sequence
+        # for conflict detection, but preserve the actual verified SAP spelling.
+        expected_desc = _raw_description_part(updates.get("material_description_final", "")).strip().casefold()
+        for other_no, other in enumerate(values[1:], 2):
+            if other_no == row_no:
+                continue
+            other_code = material_code_value(cell(other, "Kode Material SAP")).upper()
+            if not (other_code.startswith(prefix) and other_code[len(prefix):].isdigit() and int(other_code[len(prefix):]) == number):
+                continue
+            other_record = {normalize_header(h): other[i] if i < len(other) else "" for i, h in enumerate(values[0])}
+            other_desc = (final_material_description(other_record) or latest_material_description(other_record)).strip().casefold()
+            if (other_code != code or material_group_key(cell(other, "material_group")) != material_group_key(cell(row, "material_group"))
+                    or other_desc != expected_desc or canonical_status(cell(other, "status")) != STATUS_APPROVED_FINAL):
+                raise ValueError(f"Kode/nomor {code} sudah tercatat untuk item lain yang tidak cocok. Periksa master SAP.")
+    else:
+        number = material_next_number(prefix, master, (cell(r, "Kode Material SAP") for r in values[1:]))
+        code = f"{prefix}{number:05d}"
+        if historical:
+            expected_desc = _raw_description_part(updates.get("material_description_final", "")).strip().casefold()
+            for other_no, other in enumerate(values[1:], 2):
+                if other_no == row_no or not material_code_value(cell(other, "Kode Material SAP")):
+                    continue
+                other_record = {normalize_header(h): other[i] if i < len(other) else "" for i, h in enumerate(values[0])}
+                if (canonical_status(cell(other, "status")) == STATUS_APPROVED_FINAL
+                        and material_group_key(cell(other, "material_group")) == material_group_key(cell(row, "material_group"))
+                        and final_material_description(other_record).strip().casefold() == expected_desc):
+                    raise ValueError("Material yang sama sudah memiliki kode. Verifikasi dan pilih kode SAP existing, bukan generate baru.")
     old_code = material_code_value(cell(row, "Kode Material SAP"))
     updates.update({"Kode Material SAP": code, "inventory_classification": classification,
                     "material_sub_category": sub, "material_code_prefix": prefix, "material_code_sequence": number,
                     "PIC Input SAP": "AUTO / " + str(user.get("username", "")),
-                    "Waktu Input Kode SAP": iso_now(), "Status Input SAP": "Belum Diinput"})
+                    "Waktu Input Kode SAP": iso_now(), "Status Input SAP": "Sudah Diinput" if verified_existing_code else "Belum Diinput"})
     if old_code:
         updates["previous_draft_sap_code"] = old_code
     requests = [_cell_update(source.id, row_no, lookup[normalize_header(k)], v) for k,v in updates.items()]
-    requests.append(_cell_update(seq_ws.id, master[2][prefix][1], 6, number))
+    requests.append(_cell_update(seq_ws.id, master[2][prefix][1], 6,
+                    max(master[2][prefix][0], CODE_SEQUENCE_SEED.get(prefix, 0), number)))
     history_headers = _google_retry(lambda: history_ws.row_values(1))
     if historical:
         history = {"timestamp": iso_now(), "username": user.get("username", ""),
                    "role": user.get("role", ""), "activity": "MATERIAL_CODE_BACKFILL",
-                   "request_id": request_id, "description": f"Item {item_no}: {code}; " + ("sinkronisasi otomatis item final dengan klasifikasi tersimpan." if automatic_recovery else "penerbitan kode historis setelah verifikasi PIC.")}
+                   "request_id": request_id, "description": f"Item {item_no}: {code}; " + ("tautan kode existing terverifikasi PIC." if verified_existing_code else ("sinkronisasi otomatis item final dengan klasifikasi tersimpan." if automatic_recovery else "penerbitan kode historis setelah verifikasi PIC."))}
     normalized = {normalize_header(k): v for k,v in history.items()}
     requests.append({"appendCells": {"sheetId": history_ws.id,
                        "rows": [{"values": [{"userEnteredValue": {"stringValue": str(normalized.get(normalize_header(h), ""))}} for h in history_headers]}],
@@ -3302,7 +3347,7 @@ def commit_material_final(request_id: str, item_no: Any, user: dict, classificat
             clear_data_cache(name)
     return code
 
-def issue_historical_material_code(request_id: str, item_no: Any, user: dict, classification: str) -> str:
+def issue_historical_material_code(request_id: str, item_no: Any, user: dict, classification: str, verified_existing_code: str = "") -> str:
     """Issue a code only for already-final, code-less items after explicit PIC verification."""
     with _MATERIAL_CODE_LOCK:
         account = get_user(str(user.get("username", "")), fresh=True)
@@ -3326,7 +3371,8 @@ def issue_historical_material_code(request_id: str, item_no: Any, user: dict, cl
         resolve_material_prefix(item.get("material_group"), classification, read_material_code_master())
         ensure_sap_ready_sheet()
         return commit_material_final(request_id, item_no, account, classification,
-                                     {"material_description_final": final}, {}, historical=True)
+                                     {"material_description_final": final, "material_description_current": final}, {}, historical=True,
+                                     verified_existing_code=verified_existing_code)
 
 
 def historical_material_plan(item: dict, master: tuple, all_items: list[dict]) -> tuple[str, str, list[str]]:
@@ -3419,7 +3465,7 @@ def sync_complete_final_material_codes(user: dict, service: RequestService) -> d
 def render_final_code_sync(user: dict, request_service: RequestService) -> None:
     if normalize_role(user.get("role", "")) not in {ROLE_L3, ROLE_L4}:
         return
-    key = "final_code_reconciliation_v1"
+    key = "final_code_reconciliation_v2"
     if key not in st.session_state:
         try:
             with st.spinner("Sinkronisasi kode material pengajuan final..."):
@@ -3437,6 +3483,51 @@ def render_final_code_sync(user: dict, request_service: RequestService) -> None:
         st.session_state.pop(key, None)
         clear_data_cache()
         st.rerun()
+
+
+def render_batch_historical_material_codes(user: dict, service: RequestService) -> None:
+    if normalize_role(user.get("role", "")) != ROLE_L3:
+        return
+    with st.expander("Terbitkan / hubungkan kode material final secara batch", expanded=False):
+        st.caption("Hanya pengajuan Approved Final tanpa kode. Centang item yang telah diperiksa, isi klasifikasi sesuai SAP/CENTRA. Untuk material yang telah terdaftar, masukkan kode existing; jangan buat kode baru.")
+        try:
+            master = read_material_code_master()
+            items = service.get_scoped_items(user, fresh=True)
+            pending = items[(items["status"].map(canonical_status) == STATUS_APPROVED_FINAL) & (items["kode_material_sap"].map(material_code_value) == "")]
+            if pending.empty:
+                st.success("Seluruh pengajuan final sudah memiliki kode material.")
+                return
+            rows = []
+            for item in pending.to_dict("records"):
+                cls, _, issues = historical_material_plan(item, master, items.to_dict("records"))
+                rows.append({"Proses": False, "Request ID": str(item["request_id"]), "Item No": str(item["item_no"]),
+                             "Material Group": str(item.get("material_group", "")), "Deskripsi Final": final_material_description(item),
+                             "Classification": cls, "Kode SAP Existing": "", "Penyebab": "; ".join(issues) or "Siap diperiksa"})
+            key = "batch_material_recovery_v2"
+            edited = st.data_editor(pd.DataFrame(rows), hide_index=True, use_container_width=True, key=key,
+                disabled=["Request ID", "Item No", "Material Group", "Deskripsi Final", "Penyebab"],
+                column_config={"Proses": st.column_config.CheckboxColumn("Proses", default=False),
+                    "Classification": st.column_config.SelectboxColumn("Classification", options=list(master[1])),
+                    "Kode SAP Existing": st.column_config.TextColumn("Kode SAP Existing (opsional)")})
+            selected = edited[edited["Proses"] == True].to_dict("records")
+            verified = st.checkbox("Saya telah memverifikasi klasifikasi, kode existing, dan nomor terakhir terhadap SAP/CENTRA untuk setiap item yang dipilih. Item tanpa kode existing benar-benar material baru.", key="batch_material_verify_v2")
+            if st.button("Simpan / terbitkan kode untuk item terpilih", disabled=not selected or not verified, key="batch_material_issue_v2"):
+                outcomes = []
+                for row in selected:
+                    rid, ino = row["Request ID"], row["Item No"]
+                    try:
+                        code = issue_historical_material_code(rid, ino, user, row["Classification"], row["Kode SAP Existing"])
+                        outcomes.append({"Request ID": rid, "Item No": ino, "Hasil": code, "Status": "Berhasil"})
+                    except Exception as exc:
+                        outcomes.append({"Request ID": rid, "Item No": ino, "Hasil": str(exc), "Status": "Belum berhasil"})
+                        if isinstance(exc, SheetsServiceError):
+                            break
+                st.session_state["batch_material_outcomes_v2"] = outcomes
+                st.session_state.pop("final_code_reconciliation_v1", None)
+                st.session_state.pop("final_code_reconciliation_v2", None)
+                st.rerun()
+        except Exception as exc:
+            st.error(f"Pemulihan batch belum berhasil: {exc}")
 
 
 def render_historical_code_recovery(user: dict, request_service: RequestService) -> None:
@@ -3498,7 +3589,7 @@ def render_historical_code_recovery(user: dict, request_service: RequestService)
             if st.button("Terbitkan kode historis", disabled=not verified, key="historic_code_issue"):
                 code = issue_historical_material_code(str(item["request_id"]), item["item_no"], user, classification)
                 st.session_state["approval_flash"] = f"Kode material {code} berhasil diterbitkan untuk pengajuan historis."
-                st.session_state.pop("final_code_reconciliation_v1", None)
+                st.session_state.pop("final_code_reconciliation_v2", None)
                 st.rerun()
         except Exception as exc:
             st.error(str(exc))
@@ -6653,6 +6744,11 @@ def render_approval_page(user: dict, request_service: RequestService, approval_s
         unsafe_allow_html=True,
     )
 
+    if normalize_role(user.get("role", "")) == ROLE_L3:
+        outcomes = st.session_state.pop("batch_material_outcomes_v2", [])
+        if outcomes:
+            st.dataframe(pd.DataFrame(outcomes), hide_index=True, use_container_width=True)
+        render_batch_historical_material_codes(user, request_service)
     render_historical_code_recovery(user, request_service)
     queue = approval_service.get_workqueue(user)
     st.markdown('<div class="bima-vgap-12"></div>', unsafe_allow_html=True)
@@ -8858,10 +8954,10 @@ def _render_app() -> None:
             st.warning(f"Master Kode Material / kategori belum siap: {exc}")
             if st.button("Sinkronisasi Master Kode Material", key="retry_material_code_master"):
                 st.rerun()
-    if not st.session_state.get("sap_ready_material_code_checked_v6_reconcile", False):
+    if not st.session_state.get("sap_ready_material_code_checked_v7_legacy_components", False):
         try:
             ensure_sap_ready_sheet()
-            st.session_state["sap_ready_material_code_checked_v6_reconcile"] = True
+            st.session_state["sap_ready_material_code_checked_v7_legacy_components"] = True
         except Exception as exc:
             st.warning(f"SAP READY belum tersedia: {exc}")
             if st.button("Coba ulang SAP READY", key="retry_sap_ready"):
