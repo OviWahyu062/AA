@@ -9457,6 +9457,181 @@ section[data-testid="stSidebar"] .enterprise-sidebar-profile{margin:0!important;
 .st-key-material_sidebar_toggle button{background:#F0F5FA!important;color:#123C64!important;box-shadow:0 2px 6px #051C3940!important;}
 .st-key-material_sidebar_toggle button :is(p,span){color:#123C64!important;}
 
+/* Final sidebar spacing correction: prevent brand/profile/menu collisions. */
+section[data-testid="stSidebar"] > div:first-child {
+  padding:54px 12px 24px !important;
+  overflow-x:hidden !important;
+}
+section[data-testid="stSidebar"] [data-testid="stVerticalBlock"] {
+  gap:10px !important;
+  min-height:0 !important;
+}
+section[data-testid="stSidebar"] :is([data-testid="stElementContainer"],.element-container) {
+  flex:0 0 auto !important;
+  min-width:0 !important;
+}
+section[data-testid="stSidebar"] .liquid-sidebar-brand {
+  box-sizing:border-box !important;
+  width:100% !important;
+  min-height:70px !important;
+  padding:12px 9px !important;
+  margin:0 0 12px !important;
+  gap:9px !important;
+  border-radius:12px !important;
+}
+section[data-testid="stSidebar"] .liquid-sidebar-brand img {
+  display:block !important;
+  width:46% !important;
+  max-width:46% !important;
+  height:36px !important;
+  flex:0 1 46% !important;
+  object-fit:contain !important;
+}
+section[data-testid="stSidebar"] .liquid-sidebar-brand span {
+  display:block !important;
+  height:30px !important;
+  flex:0 0 1px !important;
+}
+section[data-testid="stSidebar"] .enterprise-sidebar-profile {
+  box-sizing:border-box !important;
+  width:100% !important;
+  min-height:66px !important;
+  padding:10px 11px !important;
+  margin:0 0 7px !important;
+  gap:10px !important;
+  align-items:center !important;
+  border-radius:12px !important;
+}
+section[data-testid="stSidebar"] .enterprise-avatar {
+  width:40px !important;
+  height:40px !important;
+  min-width:40px !important;
+  flex:0 0 40px !important;
+  font-size:13px !important;
+}
+section[data-testid="stSidebar"] .enterprise-profile-meta {
+  min-width:0 !important;
+  gap:4px !important;
+}
+section[data-testid="stSidebar"] .enterprise-profile-meta strong {
+  display:block !important;
+  font-size:13px !important;
+  line-height:1.3 !important;
+  white-space:nowrap !important;
+  overflow:hidden !important;
+  text-overflow:ellipsis !important;
+}
+section[data-testid="stSidebar"] .enterprise-profile-meta span {
+  display:block !important;
+  font-size:11px !important;
+  line-height:1.35 !important;
+}
+section[data-testid="stSidebar"] .st-key-enterprise_sidebar_tasks {
+  width:100% !important;
+  margin:0 0 9px !important;
+}
+section[data-testid="stSidebar"] .st-key-enterprise_sidebar_tasks button {
+  box-sizing:border-box !important;
+  display:flex !important;
+  align-items:center !important;
+  justify-content:flex-start !important;
+  width:100% !important;
+  min-height:43px !important;
+  padding:9px 12px !important;
+  border:1px solid #41698F !important;
+  border-radius:10px !important;
+  background:#17466F !important;
+  color:#EAF2FA !important;
+  box-shadow:inset 1px 1px 3px #FFFFFF10, 2px 3px 7px #061F3A35 !important;
+}
+section[data-testid="stSidebar"] .st-key-enterprise_sidebar_tasks button :is(p,span,svg) {
+  color:inherit !important;
+  font-size:12px !important;
+  line-height:1.3 !important;
+}
+section[data-testid="stSidebar"] .st-key-enterprise_sidebar_tasks button > div {
+  justify-content:flex-start !important;
+  gap:9px !important;
+}
+section[data-testid="stSidebar"] .neo-sidebar-menu-heading {
+  display:block !important;
+  box-sizing:border-box !important;
+  width:100% !important;
+  height:auto !important;
+  min-height:54px !important;
+  padding:7px 0 12px !important;
+  margin:0 0 3px !important;
+}
+section[data-testid="stSidebar"] .neo-sidebar-menu-heading .enterprise-sidebar-divider {
+  display:block !important;
+  width:calc(100% - 6px) !important;
+  height:1px !important;
+  margin:0 3px 12px !important;
+}
+section[data-testid="stSidebar"] .neo-sidebar-menu-heading .bima-sidebar-title {
+  display:block !important;
+  position:static !important;
+  height:auto !important;
+  min-height:18px !important;
+  margin:0 9px !important;
+  padding:0 !important;
+  color:#C6D9EA !important;
+  font-size:10px !important;
+  font-weight:750 !important;
+  letter-spacing:.14em !important;
+  line-height:18px !important;
+  white-space:nowrap !important;
+}
+section[data-testid="stSidebar"] [data-testid="stButton"] {
+  width:100% !important;
+  margin:0 0 4px !important;
+}
+section[data-testid="stSidebar"] [data-testid="stButton"] button {
+  box-sizing:border-box !important;
+  width:100% !important;
+  min-height:46px !important;
+  height:auto !important;
+  padding:10px 12px !important;
+  border-radius:10px !important;
+  text-align:left !important;
+  white-space:nowrap !important;
+}
+section[data-testid="stSidebar"] [data-testid="stButton"] button > div {
+  display:flex !important;
+  align-items:center !important;
+  justify-content:flex-start !important;
+  gap:9px !important;
+  min-width:0 !important;
+}
+section[data-testid="stSidebar"] [data-testid="stButton"] button p {
+  margin:0 !important;
+  font-size:13px !important;
+  line-height:1.3 !important;
+  white-space:nowrap !important;
+}
+section[data-testid="stSidebar"] .enterprise-sidebar-divider.enterprise-sidebar-actions {
+  margin:12px 3px 10px !important;
+}
+section[data-testid="stSidebar"] [data-testid="stPopover"] {
+  margin-top:5px !important;
+}
+section[data-testid="stSidebar"] [data-testid="stPopover"] button {
+  min-height:42px !important;
+  padding:9px 12px !important;
+  border-radius:10px !important;
+}
+section[data-testid="stSidebar"] .bima-sidebar-bottom-brand {
+  margin:20px 8px 6px !important;
+  padding-top:10px !important;
+  border-top:1px solid #456788 !important;
+}
+@media(max-width:820px) {
+  section[data-testid="stSidebar"] > div:first-child {padding:54px 10px 20px !important;}
+  section[data-testid="stSidebar"] .liquid-sidebar-brand {margin-bottom:10px !important;}
+  section[data-testid="stSidebar"] .neo-sidebar-menu-heading {min-height:52px !important;padding-bottom:10px !important;}
+  section[data-testid="stSidebar"] [data-testid="stButton"] button {min-height:44px !important;padding:9px 10px !important;}
+}
+
 """
 
 
