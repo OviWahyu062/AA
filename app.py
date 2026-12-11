@@ -3630,7 +3630,7 @@ def issue_historical_material_codes_batch(selected: list[dict], user: dict, reus
 def render_batch_historical_material_codes(user: dict, service: RequestService) -> None:
     if normalize_role(user.get("role", "")) != ROLE_L3:
         return
-    with st.expander("Terbitkan / hubungkan kode material final secara batch", expanded=True):
+    with st.expander("Terbitkan / hubungkan kode material final secara batch", expanded=st.session_state.get("current_page") == PAGE_APPROVAL):
         st.caption("Hanya pengajuan Approved Final tanpa kode. Centang item yang telah diperiksa, isi klasifikasi sesuai SAP/CENTRA. Untuk material yang telah terdaftar, masukkan kode existing; jangan buat kode baru.")
         try:
             master = read_material_code_master()
@@ -6000,42 +6000,122 @@ def _kv(rows: list[tuple[str, object]]) -> None:
 
 
 # ============================== pages_app/dashboard.py ==============================
+def _neo_dashboard_snapshot(items: pd.DataFrame, headers: pd.DataFrame) -> dict:
+    """Presentation-only metrics from the already authorized item snapshot."""
+    status = items.get('status', pd.Series('', index=items.index)).map(canonical_status)
+    final = status.eq(STATUS_APPROVED_FINAL)
+    pending = status.str.startswith('PENDING_')
+    rejected = status.eq(STATUS_REJECTED)
+    codes = items.get('kode_material_sap', pd.Series('', index=items.index)).map(material_code_value)
+    approved_with_code = final & codes.ne('')
+    days = []
+    for _, row in headers.iterrows():
+        if canonical_status(row.get('status', '')) == STATUS_APPROVED_FINAL:
+            elapsed = calculate_processing_days(row.get('created_at'), row.get('final_approved_at'))
+            if elapsed is not None:
+                days.append(elapsed)
+    def counts(column):
+        return items.get(column, pd.Series('', index=items.index)).fillna('').replace('', 'Tidak terisi').value_counts().to_dict()
+    return dict(total=len(items), requests=len(headers), approved=int(final.sum()),
+                pending=int(pending.sum()), rejected=int(rejected.sum()),
+                issued=int(approved_with_code.sum()), missing=int((final & codes.eq('')).sum()),
+                status_counts=status.value_counts().to_dict(), area_counts=counts('area'),
+                material_group_counts=counts('material_group'),
+                avg_days=sum(days)/len(days) if days else None)
+
+
+def _neo_monthly_trend(headers: pd.DataFrame, months: int = 6) -> go.Figure:
+    end = pd.Timestamp(now_jakarta().date()).to_period('M')
+    periods = pd.period_range(end=end, periods=months, freq='M')
+    dates = pd.to_datetime(headers.get('created_at', pd.Series(dtype='object')), errors='coerce', utc=True)
+    monthly = dates.dt.tz_convert('Asia/Jakarta').dt.tz_localize(None).dt.to_period('M').value_counts()
+    labels = [f'{INDONESIAN_MONTHS[p.month][:3]} {str(p.year)[-2:]}' for p in periods]
+    values = [int(monthly.get(p, 0)) for p in periods]
+    fig = go.Figure(go.Scatter(x=labels, y=values, mode='lines+markers', fill='tozeroy',
+        line=dict(color='#1765BA', width=3), marker=dict(size=8, color='#1765BA', line=dict(color='#FFFFFF', width=1.5)),
+        fillcolor='rgba(23,101,186,.12)', hovertemplate='%{x}: %{y} permintaan<extra></extra>'))
+    fig.update_layout(showlegend=False)
+    fig.update_xaxes(showgrid=False, fixedrange=True)
+    fig.update_yaxes(gridcolor='#D5E0EB', rangemode='tozero', dtick=1 if max(values, default=0)<6 else None, fixedrange=True)
+    return _layout(fig, height=275)
+
+
+def _neo_status_chart(counts: dict) -> go.Figure:
+    palette = {STATUS_APPROVED_FINAL:'#16815D', STATUS_REJECTED:'#C54C4C',
+               STATUS_PENDING_L1:'#D49A35', STATUS_PENDING_L2:'#B77D27',
+               STATUS_PENDING_L3:'#E8BD6E', STATUS_PENDING_L4:'#8D7850'}
+    keys = [k for k in palette if counts.get(k, 0)] + [k for k in counts if k not in palette and counts[k]]
+    total = sum(int(counts[k]) for k in keys)
+    labels = [status_label(k) for k in keys] or ['Belum ada data']
+    values = [int(counts[k]) for k in keys] or [1]
+    colors = [palette.get(k, '#91A6BC') for k in keys] or ['#CEDAE7']
+    fig = go.Figure(go.Pie(labels=labels, values=values, hole=.72, sort=False,
+        marker=dict(colors=colors, line=dict(color='#EFF4F9', width=2)), textinfo='none',
+        hovertemplate='%{label}: %{value} item<extra></extra>' if total else 'Belum ada data<extra></extra>'))
+    fig.update_layout(legend=dict(orientation='h', x=.5, xanchor='center', y=-.12, font=dict(size=10)),
+        annotations=[dict(text=f'<b>{total}</b><br>Item', x=.5, y=.5, showarrow=False,
+                          font=dict(size=17, color='#102D52'), align='center')])
+    return _layout(fig, height=275)
+
+
+def _neo_metric_grid(metrics: list[tuple[str, str, str, str]]) -> None:
+    cards=[]
+    for label, value, note, accent in metrics:
+        icon, icon_bg = _metric_icon_svg(label, value)
+        cards.append(f'<div class="neo-kpi" style="--kpi:{html.escape(accent)};--kpi-bg:{icon_bg}">'
+                     f'<div class="neo-kpi-top"><div class="neo-kpi-icon">{icon}</div><span>{html.escape(label)}</span></div>'
+                     f'<strong>{html.escape(value)}</strong><small>{html.escape(note)}</small></div>')
+    st.markdown('<div class="neo-kpi-grid">'+''.join(cards)+'</div>', unsafe_allow_html=True)
+
+
 def render_dashboard_page(user: dict, request_service: RequestService, approval_service: ApprovalService) -> None:
     role = normalize_role(str(user.get('role', '')))
     approver = role in APPROVER_ROLES
-    heading_col, action_col = st.columns([4.7, 1.45], gap='medium', vertical_alignment='bottom')
+    heading_col, action_col = st.columns([3.4, 1.3], gap='medium', vertical_alignment='center')
     with heading_col:
-        page_heading('Dashboard', 'Pantau permintaan material dan ketahui tahap persetujuan setiap item.')
+        name = html.escape(str(user.get('nama') or user.get('username') or 'Pengguna'))
+        st.markdown(f'<div class="neo-welcome"><div class="neo-eyebrow">WORKSPACE / DASHBOARD</div>'
+                    f'<h1>Selamat datang, {name}</h1><p>Pantau pengajuan, persetujuan, dan hasil kode material dalam satu halaman.</p></div>', unsafe_allow_html=True)
     with action_col:
         date_value = html.escape(f'{now_jakarta().day:02d} {INDONESIAN_MONTHS[now_jakarta().month]} {now_jakarta().year}')
         st.markdown(f'<div class="enterprise-dashboard-date">{date_value}</div>', unsafe_allow_html=True)
         if approver:
-            if st.button('Buka antrean approval', key='ux_dashboard_approval', type='primary',
-                         use_container_width=True, icon=':material/arrow_forward:'):
+            if st.button('Buka antrean approval', key='ux_dashboard_approval', type='primary', use_container_width=True, icon=':material/arrow_forward:'):
                 st.session_state['current_page'] = PAGE_APPROVAL
                 st.rerun()
-        elif st.button('Buat permintaan baru', key='ux_dashboard_submit', type='primary',
-                       use_container_width=True, icon=':material/add_circle:'):
+        elif st.button('Buat permintaan baru', key='ux_dashboard_submit', type='primary', use_container_width=True, icon=':material/add_circle:'):
             st.session_state['current_page'] = PAGE_REQUEST_FORM
             st.rerun()
-    if role == ROLE_USER and st.button("Perbarui hasil kode material", key="dashboard_refresh_codes"):
+    if role == ROLE_USER and st.button('Perbarui hasil kode material', key='dashboard_refresh_codes', icon=':material/refresh:'):
         clear_data_cache(SHEET_REQUESTS)
         clear_data_cache(SHEET_APPROVALS)
         st.rerun()
-    render_workflow_overview(ROLE_LEVEL.get(role, 'SUBMITTED'), dashboard=True)
-    metrics = request_service.get_dashboard_metrics(user)
-    counts = metrics.get('status_counts', {}) or {}
-    pending_note = ', '.join(f'L{i}: {counts.get(f"PENDING_L{i}", 0)}' for i in range(1, 5))
-    render_four_metrics([
-        ('Total Permintaan', compact_number(metrics['total']), 'Semua permintaan dalam cakupan akun', COLOR_PRIMARY),
-        ('Pending Approval', compact_number(metrics['pending']), pending_note, '#E09E21'),
-        ('Approved Final', compact_number(metrics['approved']), 'Selesai sampai Manager Area (L4)', COLOR_SUCCESS),
-        ('Rata-rata Lama Proses', f"{metrics['avg_days']:.1f} Hari".replace('.', ','), 'Permintaan yang sudah selesai', '#4C9EE5'),
+    items = request_service.get_scoped_items(user)
+    headers = request_service.get_request_headers_df(items=items)
+    m = _neo_dashboard_snapshot(items, headers)
+    _neo_metric_grid([
+        ('Total item', compact_number(m['total']), f"{m['requests']} nomor permintaan", '#1765BA'),
+        ('Approved Final', compact_number(m['approved']), 'Item selesai approval L4', '#16815D'),
+        ('Pending Approval', compact_number(m['pending']), 'Item menunggu persetujuan', '#A66C15'),
+        ('Rejected', compact_number(m['rejected']), 'Item ditolak', '#B64040'),
+        ('Kode Material Terbit', compact_number(m['issued']), 'Item final dengan kode', '#176F78'),
     ])
-    st.markdown('<div class="bima-vgap-16"></div>', unsafe_allow_html=True)
-    with st.container(border=True):
+    st.markdown('<div class="neo-dashboard-gap"></div>', unsafe_allow_html=True)
+    c1, c2 = st.columns([1.45, 1], gap='medium')
+    with c1:
+        with st.container(border=True, key='neo_trend_panel'):
+            section_heading('Tren Permintaan Material', '6 bulan terakhir • jumlah nomor permintaan')
+            st.plotly_chart(_neo_monthly_trend(headers), use_container_width=True, config={'displayModeBar':False})
+    with c2:
+        with st.container(border=True, key='neo_status_panel'):
+            section_heading('Status Approval', 'Distribusi per item material')
+            st.plotly_chart(_neo_status_chart(m['status_counts']), use_container_width=True, config={'displayModeBar':False})
+    if m['missing']:
+        st.markdown(f'<div class="neo-attention"><div><strong>{m["missing"]} item final belum memiliki kode</strong>'
+                    '<span>Data tetap tersimpan. Penerbitan mengikuti validasi sistem dan kewenangan PIC.</span></div></div>', unsafe_allow_html=True)
+    with st.container(border=True, key='neo_activity_panel'):
         st.markdown('<span class="bima-activity-panel-marker"></span>', unsafe_allow_html=True)
-        section_heading('Aktivitas Terkini', 'Urutan berdasarkan perubahan terakhir, lengkap dengan deskripsi dan posisi approval.')
+        section_heading('Aktivitas Terkini', 'Pantau status, rekomendasi, dan kode material setiap permintaan.')
         activity = request_service.read_activity(user)
         selected_activity = render_activity_table(activity, 'dashboard_activity', max_rows=RECENT_ACTIVITY_LIMIT)
     if selected_activity:
@@ -6043,36 +6123,36 @@ def render_dashboard_page(user: dict, request_service: RequestService, approval_
     selected = st.session_state.get('dashboard_selected_request', '')
     if selected:
         detail = request_service.get_scoped_request(selected, user)
-        if detail and selected in set(request_service.get_scoped_headers(user)["request_id"].astype(str)):
+        if detail and selected in set(headers.get('request_id', pd.Series(dtype=str)).astype(str)):
             with st.container(border=True):
                 section_heading(f'Detail permohonan {selected}')
                 render_request_detail(detail, approval_service.get_history(selected))
             if st.button('Tutup detail', key='dashboard_close_detail'):
                 st.session_state.pop('dashboard_selected_request', None)
                 st.rerun()
-    st.markdown('<div class="bima-vgap-12"></div>', unsafe_allow_html=True)
-    with st.expander('Lihat analitik lengkap: status, area, dan kelompok material', expanded=False):
-        st.caption('Bagian analitik diringkas agar daftar aktivitas tetap menjadi fokus utama dashboard.')
-        c1, c2 = st.columns(2, gap='medium')
-        with c1:
-            with st.container(border=True):
-                section_heading('Distribusi Status Approval')
-                st.plotly_chart(workflow_donut(metrics['status_counts']), use_container_width=True,
-                                config={'displayModeBar': False})
-        with c2:
-            with st.container(border=True):
-                section_heading('Permintaan per Area')
-                st.plotly_chart(area_bar(metrics['area_counts']), use_container_width=True,
-                                config={'displayModeBar': False})
-        c3, c4 = st.columns(2, gap='medium')
+    with st.expander('Alur persetujuan material', expanded=False):
+        render_workflow_overview(ROLE_LEVEL.get(role, 'SUBMITTED'), dashboard=True)
+    with st.expander('Analitik lengkap: area dan kelompok material', expanded=False):
+        c3,c4=st.columns(2, gap='medium')
         with c3:
             with st.container(border=True):
-                section_heading('Distribusi Material Group')
-                st.plotly_chart(material_group_bar(metrics['material_group_counts']), use_container_width=True,
-                                config={'displayModeBar': False})
+                section_heading('Item per Area')
+                st.plotly_chart(area_bar(m['area_counts']), use_container_width=True, config={'displayModeBar':False})
         with c4:
             with st.container(border=True):
-                insight_card(metrics['insights'])
+                section_heading('Distribusi Material Group')
+                st.plotly_chart(material_group_bar(m['material_group_counts']), use_container_width=True, config={'displayModeBar':False})
+        insights=[]
+        if m['area_counts']:
+            area=max(m['area_counts'], key=m['area_counts'].get)
+            insights.append(f"Area dengan item terbanyak: {area} ({m['area_counts'][area]} item).")
+        if m['material_group_counts']:
+            group=max(m['material_group_counts'], key=m['material_group_counts'].get)
+            insights.append(f"Material Group terbanyak: {group} ({m['material_group_counts'][group]} item).")
+        if m['avg_days'] is not None:
+            insights.append(f"Rata-rata penyelesaian permintaan final: {m['avg_days']:.1f} hari.")
+        insight_card(insights or ['Belum ada data pada cakupan akun ini.'])
+
 
 # ============================== pages_app/request_form.py ==============================
 # Form master-data options synchronized with the supplied HTML reference.
@@ -8886,74 +8966,117 @@ def _inject_sidebar_visibility_fix_css() -> None:
     """.replace("__DISPLAY__", visibility).replace("__OFFSET__", offset), unsafe_allow_html=True)
 
 
+_CORPORATE_NEO_CSS = r"""
+:root{--neo-navy:#0B2F5B;--neo-blue:#1765BA;--neo-gold:#D5A441;--neo-bg:#E8EFF6;--neo-text:#142D49;--neo-muted:#4F657C;--neo-raised:6px 6px 15px #BFCEDC80,-5px -5px 13px #FFFFFFB8;--neo-inset:inset 3px 3px 7px #C7D4E080,inset -3px -3px 7px #FFFFFFB8;}
+[data-testid="stAppViewContainer"], [data-testid="stMain"]{background:#E8EFF6 !important;background-image:none !important;color:#142D49 !important;}
+[data-testid="stMainBlockContainer"]{max-width:1600px !important;}
+.st-key-corporate_header{background:#EFF4F9 !important;border-bottom:1px solid #C9D7E5 !important;box-shadow:0 4px 14px #BFCEDC65 !important;backdrop-filter:none !important;}
+.enterprise-header-brand strong{color:#0B2F5B !important;font-size:21px !important;letter-spacing:.015em !important;}
+.enterprise-header-brand span{color:#4F657C !important;}
+section[data-testid="stSidebar"]{background:#0B2F5B !important;border-right:1px solid #153C67 !important;box-shadow:5px 0 20px #173A5A25 !important;}
+section[data-testid="stSidebar"] > div:first-child{background:linear-gradient(180deg,#0B2F5B 0%,#0D3B66 65%,#0C5279 100%) !important;backdrop-filter:none !important;}
+section[data-testid="stSidebar"] .liquid-sidebar-brand{background:#F4F8FC !important;border:1px solid #FFFFFF !important;border-radius:12px !important;box-shadow:3px 4px 9px #051C3955 !important;}
+section[data-testid="stSidebar"] .enterprise-sidebar-profile{background:#153F6C !important;border:1px solid #3B5F85 !important;box-shadow:4px 4px 10px #08254488,-2px -2px 7px #23527D70 !important;backdrop-filter:none !important;}
+section[data-testid="stSidebar"] .enterprise-avatar{background:#D5A441 !important;color:#132D4A !important;box-shadow:inset 0 1px 1px #FFFFFF66 !important;}
+section[data-testid="stSidebar"] .enterprise-profile-meta strong{color:#FFFFFF !important;}
+section[data-testid="stSidebar"] .enterprise-profile-meta span{color:#D0E1F2 !important;}
+section[data-testid="stSidebar"] .bima-sidebar-title{color:#BCD1E5 !important;}
+section[data-testid="stSidebar"] .enterprise-sidebar-divider{background:#456788 !important;}
+section[data-testid="stSidebar"] [data-testid="stButton"] button[kind="secondary"]{background:transparent !important;border:1px solid transparent !important;color:#E3EDF8 !important;box-shadow:none !important;}
+section[data-testid="stSidebar"] [data-testid="stButton"] button[kind="secondary"]:hover{background:#1A4C7B !important;border-color:#426B91 !important;color:#FFFFFF !important;}
+section[data-testid="stSidebar"] [data-testid="stButton"] button[kind="primary"]{background:#1765BA !important;border:1px solid #5A97D5 !important;border-left:3px solid #D5A441 !important;color:#FFFFFF !important;box-shadow:inset 2px 2px 6px #073A7860,inset -2px -2px 5px #6EA2D230 !important;}
+section[data-testid="stSidebar"] [data-testid="stButton"] button p,section[data-testid="stSidebar"] [data-testid="stButton"] button span{color:inherit !important;}
+section[data-testid="stSidebar"] [data-testid="stPopover"] button{background:#123D68 !important;border-color:#41698F !important;color:#E4EFFA !important;}
+section[data-testid="stSidebar"] [data-testid="stPopover"] button p{color:inherit !important;}
+section[data-testid="stSidebar"] .bima-sidebar-bottom-brand strong{color:#F4F8FC !important;}
+section[data-testid="stSidebar"] .bima-sidebar-bottom-brand span,section[data-testid="stSidebar"] .bima-sidebar-bottom-brand small{color:#C7D9E9 !important;}
+.st-key-material_sidebar_toggle button{background:#153F6C !important;color:#FFFFFF !important;border-color:#41698F !important;box-shadow:2px 3px 8px #0A2B5433 !important;}
+.st-key-material_sidebar_toggle button p,.st-key-material_sidebar_toggle button span{color:inherit !important;}
+.bima-page-head h1,.bima-section-title h3,.bima-card-title{color:#0B2F5B !important;}
+.bima-page-head h1{font-size:clamp(26px,2.6vw,34px) !important;letter-spacing:-.025em !important;}
+.bima-page-head p,.bima-card-subtitle{color:#4F657C !important;}
+div[data-testid="stVerticalBlockBorderWrapper"],.bima-card,.ux-overview,.bima-metric-card,.bima-page-intro,.enterprise-dashboard-date,[data-testid="stExpander"]{background:#EDF3F8 !important;border:1px solid #F8FBFF !important;box-shadow:var(--neo-raised) !important;backdrop-filter:none !important;border-radius:15px !important;}
+/* Keep dense tables and nested activity cards crisp rather than over-embossed. */
+div[data-testid="stVerticalBlockBorderWrapper"]:has(.ux-activity-card-marker):not(:has(.bima-activity-panel-marker)),div[data-testid="stVerticalBlockBorderWrapper"]:has(.ux-list-card-marker):not(:has(.bima-list-panel-marker)){background:#F5F8FB !important;box-shadow:none !important;border:1px solid #D1DDE8 !important;border-radius:11px !important;}
+.ux-overview-track,.ux-overview-step{background:#E7EEF5 !important;box-shadow:var(--neo-inset) !important;border-color:#D0DCE7 !important;}
+.ux-overview-step.ux-stage-focus{background:#D6E8F9 !important;border-color:#76A5D7 !important;}
+[data-testid="stTextInput"] input,[data-testid="stNumberInput"] input,[data-testid="stDateInput"] input,[data-testid="stTextArea"] textarea,[data-testid="stSelectbox"] > div > div,[data-testid="stMultiSelect"] > div > div{background:#E6EDF4 !important;color:#142D49 !important;border:1px solid #BFCEDC !important;border-radius:10px !important;box-shadow:var(--neo-inset) !important;}
+[data-testid="stTextInput"] input:focus,[data-testid="stNumberInput"] input:focus,[data-testid="stTextArea"] textarea:focus{border-color:#1765BA !important;box-shadow:0 0 0 2px #9FC6EB !important;}
+[data-testid="stTextInput"] input::placeholder,[data-testid="stTextArea"] textarea::placeholder{color:#63788D !important;opacity:1 !important;}
+[data-testid="stButton"] button[kind="primary"],[data-testid="stFormSubmitButton"] button{background:#1765BA !important;color:#FFFFFF !important;border:1px solid #14569F !important;box-shadow:3px 4px 8px #9EB9D180,inset 0 1px 0 #FFFFFF25 !important;}
+[data-testid="stButton"] button[kind="secondary"],[data-testid="stDownloadButton"] button{background:#EDF3F8 !important;color:#123B68 !important;border:1px solid #BBCDDD !important;box-shadow:3px 3px 7px #BFCCD980,-2px -2px 6px #FFFFFFB0 !important;}
+[data-testid="stButton"] button:focus-visible,[data-testid="stFormSubmitButton"] button:focus-visible,[data-testid="stDownloadButton"] button:focus-visible{outline:3px solid #D5A441 !important;outline-offset:3px !important;}
+[data-testid="stButton"] button:disabled,[data-testid="stFormSubmitButton"] button:disabled,[data-testid="stDownloadButton"] button:disabled{background:#D9E2EB !important;color:#607387 !important;border-color:#BFCEDC !important;box-shadow:none !important;opacity:.8 !important;cursor:not-allowed !important;}
+.neo-welcome{margin:2px 0 16px;padding:0 2px;}
+.neo-eyebrow{font-size:10px;font-weight:750;letter-spacing:.13em;color:#466480;margin-bottom:8px;}
+.neo-welcome h1{font-size:clamp(25px,2.65vw,34px) !important;line-height:1.18;color:#0B2F5B !important;letter-spacing:-.025em;margin:0 0 6px !important;padding:0 !important;}
+.neo-welcome p{color:#4F657C;font-size:13px;line-height:1.5;margin:0;}
+.neo-kpi-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,155px),1fr));gap:14px;padding:4px 3px 8px;}
+.neo-kpi{display:flex;flex-direction:column;justify-content:space-between;min-height:130px;background:#EDF3F8;border:1px solid #F8FBFF;box-shadow:var(--neo-raised);border-radius:15px;padding:15px 13px;min-width:0;}
+.neo-kpi-top{display:flex;align-items:center;gap:9px;color:#253D57;font-size:12px;font-weight:650;line-height:1.25;min-height:36px;}
+.neo-kpi-icon{width:36px;height:36px;flex:0 0 36px;display:grid;place-items:center;color:var(--kpi);background:var(--kpi-bg);border-radius:11px;box-shadow:inset 1px 1px 3px #B4C2CF45;}
+.neo-kpi-icon svg{width:22px;height:22px;}
+.neo-kpi strong{font-size:clamp(26px,2.3vw,34px);line-height:1.1;color:#0B2F5B;font-variant-numeric:tabular-nums;margin:9px 0 4px;font-weight:750;}
+.neo-kpi small{color:#4F657C;font-size:11px;line-height:1.35;}
+.neo-dashboard-gap{height:8px;}
+.neo-attention{background:#F5EDD9;border:1px solid #DAC38F;border-left:4px solid #B78327;border-radius:11px;padding:12px 16px;color:#654A16;margin:4px 0 7px;}
+.neo-attention strong,.neo-attention span{display:block;}.neo-attention span{font-size:12px;margin-top:3px;}
+.st-key-neo_trend_panel,.st-key-neo_status_panel{min-height:340px;}
+@media(max-width:820px){.neo-kpi-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;}.neo-kpi{min-height:115px;padding:12px;}.neo-welcome{margin:0 0 10px;}.st-key-neo_trend_panel,.st-key-neo_status_panel{min-height:0;}}
+@media(max-width:400px){.neo-kpi-grid{grid-template-columns:1fr;}}
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{transition:none !important;animation:none !important;}}
+"""
+
+
+def _inject_corporate_neo_css() -> None:
+    st.markdown('<style>'+_CORPORATE_NEO_CSS+'</style>', unsafe_allow_html=True)
+
+
 def _render_login() -> None:
     bg = image_to_data_uri(LOGIN_BG)
     danantara = image_to_data_uri(DANANTARA_LOGO)
     pelindo = image_to_data_uri(PELINDO_BIMA_LOGO)
-    st.markdown(
-        f"""
-        <style>
-          [data-testid="stSidebar"] {{ display:none !important; }}
-          [data-testid="stMainBlockContainer"] {{ padding:0 !important; max-width:100% !important; margin:0 !important; }}
-          [data-testid="stAppViewContainer"] {{ background-image:linear-gradient(120deg,rgba(7,25,39,.38),rgba(21,69,101,.18),rgba(255,255,255,.04)),url('{bg}') !important; background-size:cover !important; background-position:center center !important; background-repeat:no-repeat !important; min-height:100vh !important; }}
-          .login-logos {{ left:5vw !important; right:5vw !important; top:4.5vh !important; }}
-          .login-logos img:first-child {{ width:126px !important; max-height:40px !important; }}
-          .login-logos img:last-child {{ width:136px !important; max-height:43px !important; }}
-          .login-side-copy {{ left:5.2vw !important; top:43vh !important; font-size:10px !important; letter-spacing:.12em !important; color:rgba(255,255,255,.78) !important; text-shadow:0 1px 12px rgba(0,0,0,.25) !important; }}
-          .login-footer-copy {{ left:5.2vw !important; bottom:4.2vh !important; font-size:9px !important; color:rgba(255,255,255,.68) !important; text-shadow:0 1px 10px rgba(0,0,0,.22) !important; }}
-          [data-testid="stForm"] {{ width:100% !important; max-width:410px !important; margin:0 auto !important; border:1px solid rgba(255,255,255,.34) !important; border-radius:28px !important; padding:28px 28px 23px !important; background:linear-gradient(145deg,rgba(255,255,255,.94),rgba(239,248,255,.84)) !important; box-shadow:0 28px 70px rgba(4,18,30,.30), inset 0 1px 0 rgba(255,255,255,.30) !important; backdrop-filter:blur(22px) saturate(135%) !important; -webkit-backdrop-filter:blur(22px) saturate(135%) !important; }}
-          .login-card-title {{ margin-bottom:16px !important; }}
-          .login-card-title .eyebrow {{ font-size:10px !important; color:#52677A !important; letter-spacing:.11em !important; }}
-          .login-card-title h1 {{ font-size:27px !important; line-height:1.15 !important; color:#173b56 !important; margin:7px 0 3px !important; font-weight:650 !important; letter-spacing:-.02em !important; }}
-          .login-card-title strong {{ font-size:14px !important; color:#0066B3 !important; }}
-          .login-card-title p {{ max-width:315px !important; margin:9px auto 0 !important; font-size:11px !important; line-height:1.5 !important; color:#52677A !important; }}
-          [data-testid="stForm"] label p {{ font-size:11.5px !important; font-weight:650 !important; color:#111111 !important; text-shadow:none !important; }}
-          [data-testid="stForm"] input {{ min-height:46px !important; border:1px solid rgba(255,255,255,.42) !important; border-radius:13px !important; font-size:13px !important; color:#111111 !important; -webkit-text-fill-color:#111111 !important; caret-color:#111111 !important; background:rgba(255,255,255,.56) !important; box-shadow:inset 0 1px 0 rgba(255,255,255,.34) !important; }}
-          [data-testid="stForm"] input::placeholder {{ color:rgba(17,17,17,.62) !important; opacity:1 !important; }}
-          [data-testid="stFormSubmitButton"] button {{ min-height:46px !important; border-radius:999px !important; background:linear-gradient(135deg,rgba(0,102,179,.92),rgba(29,147,214,.86)) !important; border:1px solid rgba(255,255,255,.30) !important; color:#FFFFFF !important; font-size:12px !important; font-weight:680 !important; box-shadow:0 12px 26px rgba(0,58,100,.24), inset 0 1px 0 rgba(255,255,255,.20) !important; }}
-          .login-corporate-note {{ margin-top:14px !important; padding-top:12px !important; border-top:1px solid rgba(255,255,255,.20) !important; font-size:9.5px !important; color:#52677A !important; }}
-          @media (max-width:820px) {{
-            .login-side-copy,.login-footer-copy {{display:none !important;}}
-            .login-logos {{left:10px !important; right:10px !important; top:3vh !important;
-                display:flex !important; flex-wrap:wrap !important; justify-content:center !important;
-                gap:12px !important; max-width:calc(100vw - 20px) !important;}}
-            .login-logos img:first-child {{width:auto !important;max-width:35vw !important;max-height:38px !important;}}
-            .login-logos img:last-child {{width:auto !important;max-width:51vw !important;max-height:38px !important;}}
-            [data-testid="stMainBlockContainer"] {{padding:0 12px 22px !important;}}
-            div[data-testid="stHorizontalBlock"] {{display:flex !important;flex-wrap:wrap !important;gap:0 !important;}}
-            div[data-testid="stHorizontalBlock"] > div[data-testid="stColumn"] {{flex:1 1 100% !important;min-width:0 !important;width:100% !important;}}
-            [data-testid="stForm"] {{width:100% !important;max-width:min(410px,100%) !important;
-                padding:22px 17px !important;}}
-            [data-testid="stForm"] input {{font-size:16px !important;min-height:44px !important;}}
-            [data-testid="stFormSubmitButton"] button {{min-height:46px !important;}}
-            .bima-login-spacer {{height:clamp(85px,14vh,135px) !important;}}
-          }}
-        </style>
-        <div class="login-logos">
-          <img src="{danantara}" alt="Danantara Indonesia">
-          <img src="{pelindo}" alt="Pelindo PT BIMA">
-        </div>
-        <div class="login-side-copy">INTEGRATED MARITIME SOLUTIONS<br>FOR A SUSTAINABLE INDONESIA</div>
-        <div class="login-footer-copy"><strong>PT BIMA</strong><br>Integrated Maritime Solutions<br>Sistem Master Material SAP</div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-    st.markdown('<div class="bima-login-spacer" style="height:18vh"></div>', unsafe_allow_html=True)
-    left, center, right = st.columns([1.25, 0.76, 1.25], gap="large")
+    st.markdown(r'''
+    <style>
+    [data-testid="stSidebar"]{display:none !important;}
+    [data-testid="stAppViewContainer"], [data-testid="stMain"]{background:#E8EFF6 !important;min-height:100vh;}
+    [data-testid="stMainBlockContainer"]{max-width:1350px !important;margin:0 auto !important;padding:clamp(30px,7vh,90px) 32px 35px !important;}
+    .neo-login-hero{position:relative;isolation:isolate;display:flex;flex-direction:column;justify-content:space-between;min-height:550px;padding:32px;color:#FFFFFF;border-radius:26px;overflow:hidden;background:linear-gradient(150deg,#092D56E8,#0B4D8090 55%,#062D55E6),url('__BG__') center center/cover no-repeat;box-shadow:9px 9px 22px #B4C5D6,-7px -7px 20px #FFFFFFB0;border:1px solid #FFFFFF80;}
+    .neo-login-hero::after{content:'';position:absolute;bottom:0;right:-8%;width:75%;height:9px;transform:skewX(-35deg);background:#D5A441;z-index:-1;}
+    .neo-login-logos{display:flex;align-items:center;gap:16px;background:#F7FAFD;border-radius:13px;padding:13px 17px;align-self:flex-start;max-width:100%;}
+    .neo-login-logos img:first-child{width:125px;max-width:42%;height:44px;object-fit:contain;}
+    .neo-login-logos img:last-child{width:145px;max-width:48%;height:41px;object-fit:contain;}
+    .neo-login-logos i{width:1px;height:32px;background:#D1DFEB;}
+    .neo-login-hero small{color:#D5E6F6;letter-spacing:.12em;font-size:11px;font-weight:650;}
+    .neo-login-hero h1{color:#FFFFFF !important;font-size:clamp(29px,4vw,50px) !important;line-height:1.08 !important;letter-spacing:-.025em;margin:13px 0 !important;padding:0 !important;}
+    .neo-login-hero p{color:#EDF5FD !important;font-size:15px;line-height:1.6;max-width:390px;}
+    .neo-login-hero-foot{border-top:1px solid #FFFFFF45;padding-top:16px;color:#DBEAF7;font-size:11px;letter-spacing:.05em;}
+    [data-testid="stForm"]{max-width:490px !important;margin:0 auto !important;background:#EDF3F8 !important;border:1px solid #FFFFFF !important;border-radius:23px !important;padding:34px 31px !important;box-shadow:8px 8px 20px #BFCCD9A0,-7px -7px 18px #FFFFFFC0 !important;backdrop-filter:none !important;}
+    .login-card-title{text-align:left !important;margin-bottom:20px !important;}
+    .login-card-title .eyebrow{color:#526B83 !important;font-size:11px !important;letter-spacing:.12em !important;}
+    .login-card-title h1{font-size:30px !important;line-height:1.17;color:#0B2F5B !important;letter-spacing:-.025em;margin:8px 0 !important;}
+    .login-card-title strong{color:#1765BA !important;font-size:14px !important;}
+    .login-card-title p{color:#4F657C !important;font-size:13px !important;margin:10px 0 0 !important;line-height:1.55;max-width:none !important;}
+    [data-testid="stForm"] label p{color:#183956 !important;font-size:13px !important;font-weight:650 !important;}
+    [data-testid="stForm"] input{min-height:48px !important;color:#142D49 !important;-webkit-text-fill-color:#142D49 !important;background:#E6EDF4 !important;border:1px solid #BFCEDC !important;border-radius:11px !important;box-shadow:inset 3px 3px 7px #C5D2DE80,inset -3px -3px 7px #FFFFFFB0 !important;font-size:14px !important;}
+    [data-testid="stForm"] input:focus{outline:2px solid #1765BA !important;outline-offset:1px;}
+    [data-testid="stForm"] input::placeholder{color:#667B90 !important;-webkit-text-fill-color:#667B90 !important;opacity:1 !important;}
+    [data-testid="stFormSubmitButton"] button{min-height:48px !important;border-radius:12px !important;background:#1765BA !important;color:#FFFFFF !important;border:1px solid #0D539C !important;font-weight:700 !important;box-shadow:4px 4px 9px #9EB6CE90,inset 0 1px 0 #FFFFFF40 !important;}
+    [data-testid="stFormSubmitButton"] button:focus-visible{outline:3px solid #D5A441 !important;outline-offset:3px !important;}
+    .login-corporate-note{color:#526B83 !important;border-top:1px solid #D0DCE7 !important;font-size:11px !important;line-height:1.5;}
+    @media(max-width:820px){[data-testid="stMainBlockContainer"]{padding:20px 16px 30px !important;}div[data-testid="stHorizontalBlock"]{flex-wrap:wrap !important;}div[data-testid="stHorizontalBlock"]>div[data-testid="stColumn"]{flex:1 1 100% !important;width:100% !important;min-width:0 !important;}.neo-login-hero{min-height:250px;padding:23px;}.neo-login-hero h1{font-size:29px !important;}.neo-login-hero p{font-size:12px;}.neo-login-logos{padding:8px 12px;}.neo-login-hero-foot{display:none;}[data-testid="stForm"]{padding:25px 20px !important;max-width:100% !important;}[data-testid="stForm"] input{font-size:16px !important;}}
+    </style>'''.replace('__BG__',bg), unsafe_allow_html=True)
+    left, center = st.columns([1.15, 1], gap='large', vertical_alignment='center')
+    with left:
+        st.markdown(f'<div class="neo-login-hero"><div class="neo-login-logos">'
+                    f'<img src="{pelindo}" alt="Pelindo Jasa Maritim BIMA"><i></i><img src="{danantara}" alt="Danantara Indonesia"></div>'
+                    '<div><small>INTEGRATED MARITIME SOLUTIONS</small><h1>Sistem<br>Master Material</h1>'
+                    '<p>Pengajuan, persetujuan, dan penerbitan kode material SAP dalam satu sistem terintegrasi.</p></div>'
+                    '<div class="neo-login-hero-foot">PT BIMA &nbsp; | &nbsp; CORPORATE WORKSPACE</div></div>',unsafe_allow_html=True)
     with center:
         with st.form("login_form", clear_on_submit=False):
-            st.markdown(
-                """
-                <div class="login-card-title">
-                  <div class="eyebrow">SELAMAT DATANG DI</div>
-                  <h1>Sistem Master Material</h1>
-                  <strong>PT BIMA</strong>
-                  <p>Gunakan username dan password akun Anda untuk mengakses sistem.</p>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
+            st.markdown('<div class="login-card-title"><div class="eyebrow">AKSES SISTEM</div><h1>Masuk ke sistem</h1>'
+                        '<strong>Master Material PT BIMA</strong><p>Gunakan username dan password akun korporat Anda.</p></div>', unsafe_allow_html=True)
             username = st.text_input("Username", placeholder="Masukkan username", autocomplete="username")
             password = st.text_input("Password", type="password", placeholder="Masukkan password", autocomplete="current-password")
             submitted = st.form_submit_button("MASUK", use_container_width=True)
@@ -8977,6 +9100,7 @@ def _render_login() -> None:
                 st.error(str(exc))
             except Exception:
                 st.error("Login gagal diproses. Periksa koneksi dan konfigurasi sistem.")
+
 
 def _set_authenticated_user(user: dict) -> None:
     st.session_state.pop("logout_requested", None)
@@ -9025,6 +9149,7 @@ def _render_app() -> None:
     _inject_responsive_css()
     _inject_glass_theme_css()
     _inject_sidebar_visibility_fix_css()
+    _inject_corporate_neo_css()
     user = _current_user()
     # Existing sessions and cookies may store older role labels. The account
     # is re-normalized each render; refuse an unknown level instead of showing
@@ -9109,13 +9234,6 @@ def _render_app() -> None:
             if st.button("Coba ulang pengaturan worksheet", key="retry_sheet_visibility"):
                 st.rerun()
 
-    render_final_code_sync(user, request_service)
-    if normalize_role(user.get("role", "")) == ROLE_L3:
-        outcomes = st.session_state.pop("batch_material_outcomes_v2", [])
-        if outcomes:
-            st.dataframe(pd.DataFrame(outcomes), hide_index=True, use_container_width=True)
-        render_batch_historical_material_codes(user, request_service)
-
     current_page = str(st.session_state.get("current_page", PAGE_DASHBOARD))
     if not page_allowed(str(user.get("role", "")), current_page):
         current_page = PAGE_DASHBOARD
@@ -9140,12 +9258,22 @@ def _render_app() -> None:
         _logout(user)
     render_mobile_navigation(user, str(st.session_state.get('current_page', PAGE_DASHBOARD)))
 
+    dashboard_slot = st.container() if current_page == PAGE_DASHBOARD else None
+    render_final_code_sync(user, request_service)
+    if normalize_role(user.get("role", "")) == ROLE_L3:
+        outcomes = st.session_state.pop("batch_material_outcomes_v2", [])
+        if outcomes:
+            st.dataframe(pd.DataFrame(outcomes), hide_index=True, use_container_width=True)
+        render_batch_historical_material_codes(user, request_service)
+
+
     try:
         page = str(st.session_state.get("current_page", PAGE_DASHBOARD))
         if not page_allowed(str(user.get("role", "")), page):
             raise PermissionError("Anda tidak memiliki akses ke halaman tersebut.")
         if page == PAGE_DASHBOARD:
-            render_dashboard_page(user, request_service, approval_service)
+            with dashboard_slot:
+                render_dashboard_page(user, request_service, approval_service)
         elif page == PAGE_REQUEST_FORM:
             render_request_form_page(user, request_service, approval_service)
         elif page == PAGE_APPROVAL:
