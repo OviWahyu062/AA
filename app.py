@@ -5334,8 +5334,9 @@ def render_header(user: dict, notification_count: int = 0) -> bool:
         st.markdown(
             '<span class="bima-header-marker"></span>'
             '<div class="enterprise-responsive-header">'
+            '<div class="enterprise-system-logo" aria-hidden="true"><svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"><path d="m16 3 12 6-12 6L4 9Z"/><path d="m4 15 12 6 12-6M4 21l12 6 12-6"/></svg></div>'
             '<div class="enterprise-header-brand">'
-            '<strong>MASTER MATERIAL</strong>'
+            '<strong>Data Sistem Master Material</strong>'
             '<span>Sistem Pengajuan dan Persetujuan SAP</span>'
             '</div>'
             '<div class="enterprise-company-logos" aria-label="Identitas perusahaan">'
@@ -6059,98 +6060,428 @@ def _neo_status_chart(counts: dict) -> go.Figure:
 
 
 def _neo_metric_grid(metrics: list[tuple[str, str, str, str]]) -> None:
-    cards=[]
+    cards = []
     for label, value, note, accent in metrics:
         icon, icon_bg = _metric_icon_svg(label, value)
         cards.append(f'<div class="neo-kpi" style="--kpi:{html.escape(accent)};--kpi-bg:{icon_bg}">'
-                     f'<div class="neo-kpi-top"><div class="neo-kpi-icon">{icon}</div><span>{html.escape(label)}</span></div>'
-                     f'<strong>{html.escape(value)}</strong><small>{html.escape(note)}</small></div>')
+                     f'<div class="neo-kpi-icon">{icon}</div><div class="neo-kpi-copy">'
+                     f'<span>{html.escape(label)}</span><strong>{html.escape(value)}</strong>'
+                     f'<small>{html.escape(note)}</small></div></div>')
     st.markdown('<div class="neo-kpi-grid">'+''.join(cards)+'</div>', unsafe_allow_html=True)
+
+
+_DASHBOARD_COMPACT_CSS = r"""
+/* Dashboard composition aligned to the approved Corporate Neumorphism reference. */
+
+
+.enterprise-responsive-header{min-height:44px !important;}
+.enterprise-header-brand strong{font-size:18px !important;}
+.neo-dashboard-head{display:flex;align-items:flex-end;justify-content:space-between;gap:18px;margin:5px 0 15px;padding:0 2px;}
+.neo-welcome{margin:0 !important;padding:0 !important;min-width:0;}
+.neo-eyebrow{font-size:10px;font-weight:760;letter-spacing:.12em;color:#627B94;margin:0 0 5px;}
+.neo-welcome h1{font-size:clamp(23px,2.1vw,30px) !important;line-height:1.16 !important;margin:0 0 5px !important;padding:0 !important;color:#0B2F5B !important;font-weight:780 !important;letter-spacing:-.025em !important;}
+.neo-welcome p{font-size:12px !important;line-height:1.45 !important;color:#647B91 !important;margin:0 !important;}
+.neo-dashboard-date{display:inline-flex;align-items:center;justify-content:flex-end;gap:7px;color:#49647E;font-size:11px;font-weight:650;background:#EDF3F8;border:1px solid #F8FBFF;border-radius:10px;padding:8px 11px;box-shadow:3px 3px 7px #BFCCD970,-3px -3px 7px #FFFFFFB0;margin:0 0 7px auto;}
+.neo-kpi-grid{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:11px;padding:2px 2px 5px;margin:0 0 12px;}
+.neo-kpi{display:flex;flex-direction:column;justify-content:flex-start;min-height:104px;padding:11px 12px 10px;border-radius:13px;background:#EDF3F8;border:1px solid #F8FBFF;box-shadow:4px 4px 10px #BFCCD970,-4px -4px 10px #FFFFFFB5;min-width:0;overflow:hidden;}
+.neo-kpi-top{display:flex;align-items:center;gap:8px;min-height:30px;font-size:10.5px;line-height:1.2;color:#405B74;font-weight:720;}
+.neo-kpi-icon{height:30px;width:30px;flex:0 0 30px;border-radius:9px;display:grid;place-items:center;box-shadow:inset 1px 1px 3px #B4C2CF45;}
+.neo-kpi-icon svg{height:17px;width:17px;}
+.neo-kpi strong{font-size:27px;line-height:1.05;color:#0B2F5B;font-weight:780;margin:6px 0 2px;font-variant-numeric:tabular-nums;}
+.neo-kpi small{font-size:9.5px;line-height:1.25;color:#71859A;white-space:normal;}
+.st-key-neo_chart_row,.st-key-neo_lower_row{margin-top:7px !important;}
+.st-key-neo_chart_row [data-testid="stHorizontalBlock"],.st-key-neo_lower_row [data-testid="stHorizontalBlock"]{align-items:stretch !important;gap:12px !important;}
+.st-key-neo_chart_row [data-testid="stColumn"],.st-key-neo_lower_row [data-testid="stColumn"]{min-width:0 !important;display:flex !important;flex-direction:column !important;}
+.st-key-neo_trend_panel,.st-key-neo_status_panel,.st-key-neo_feed_panel,.st-key-neo_results_panel,.st-key-neo_attention_panel{height:100% !important;min-width:0 !important;background:#EDF3F8 !important;border:1px solid #F8FBFF !important;box-shadow:4px 4px 11px #BFCCD970,-4px -4px 10px #FFFFFFB5 !important;border-radius:14px !important;padding:12px 13px !important;}
+.st-key-neo_trend_panel,.st-key-neo_status_panel,.st-key-neo_feed_panel{min-height:248px !important;}
+.st-key-neo_results_panel,.st-key-neo_attention_panel{min-height:275px !important;}
+.st-key-neo_chart_row [data-testid="stVerticalBlock"],.st-key-neo_lower_row [data-testid="stVerticalBlock"]{gap:7px !important;}
+.neo-panel-head{display:flex;align-items:flex-start;justify-content:space-between;gap:8px;margin:0 0 5px;}
+.neo-panel-title{font-size:13px;font-weight:770;color:#0B2F5B;line-height:1.3;}
+.neo-panel-sub{font-size:10px;color:#73879B;line-height:1.35;margin-top:2px;}
+.neo-panel-tag{font-size:9px;font-weight:700;color:#526F89;background:#E2EAF2;border:1px solid #D4DFE9;border-radius:20px;padding:4px 7px;white-space:nowrap;}
+.neo-status-legend{display:grid;gap:4px;margin:-1px 0 1px;} .neo-status-legend>div{display:grid;grid-template-columns:8px minmax(0,1fr) auto;align-items:center;gap:6px;font-size:9px;color:#60778D;line-height:1.2;} .neo-status-legend i{width:7px;height:7px;border-radius:50%;display:block;} .neo-status-legend b{font-size:9px;color:#25445F;font-weight:750;}
+.neo-feed{margin-top:6px;}
+.neo-feed-row{display:flex;align-items:center;gap:8px;min-height:37px;padding:5px 0;border-bottom:1px solid #DDE6EF;}
+.neo-feed-row:last-child{border-bottom:0;}
+.neo-feed-icon{width:26px;height:26px;flex:0 0 26px;border-radius:8px;display:grid;place-items:center;}
+.neo-feed-icon svg{width:15px;height:15px;}
+.neo-feed-copy{min-width:0;flex:1;}
+.neo-feed-copy strong,.neo-feed-copy span{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.neo-feed-copy strong{font-size:10.5px;color:#143B64;line-height:1.25;}
+.neo-feed-copy span,.neo-feed-row small{font-size:9.5px;color:#71859A;line-height:1.3;}
+.neo-feed-row small{flex:none;}
+.neo-table-toolbar{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:2px 0 7px;}
+.neo-table-scroll{overflow-x:auto;max-width:100%;border:1px solid #D4DFEA;border-radius:9px;background:#F8FAFC;}
+.neo-result-table{border-collapse:collapse;width:100%;min-width:650px;font-size:10.5px;line-height:1.35;text-align:left;background:#F8FAFC;}
+.neo-result-table th{padding:8px 8px;background:#E2EAF2;color:#25445F;font-size:9px;font-weight:780;text-align:left;white-space:nowrap;letter-spacing:.025em;}
+.neo-result-table td{padding:8px;border-bottom:1px solid #E0E8F0;vertical-align:middle;color:#354D64;overflow-wrap:anywhere;}
+.neo-result-table td:first-child{white-space:nowrap;}
+.neo-result-table td strong{color:#1765BA;font-weight:750;}
+.neo-result-table td small{display:block;color:#8293A3;font-size:9px;margin-top:2px;}
+.neo-result-table tr:nth-child(even){background:#F0F5F9;}
+.neo-result-table tr:last-child td{border-bottom:0;}
+.neo-result-table .status-badge{font-size:9px !important;padding:3px 6px !important;white-space:nowrap;}
+.neo-result-table .neo-code-issued{color:#08734F;font-weight:780;white-space:nowrap;}
+.neo-result-table .neo-code-wait{color:#9A681A;font-weight:650;}
+.neo-attention-number{font-size:36px;line-height:1;color:#0B2F5B;font-weight:790;margin:10px 0 2px;font-variant-numeric:tabular-nums;}
+.neo-attention-copy{font-size:10.5px;color:#637A90;line-height:1.45;margin:7px 0 9px;}
+.neo-checklist{display:grid;gap:7px;margin:9px 0 12px;}
+.neo-checklist-row{display:flex;align-items:flex-start;gap:7px;color:#526B82;font-size:10px;line-height:1.35;}
+.neo-checklist-row b{color:#16815D;font-size:12px;line-height:1;}
+.st-key-neo_attention_panel button,.st-key-neo_results_panel button,.st-key-neo_feed_panel button{min-height:32px !important;font-size:10.5px !important;padding:5px 9px !important;border-radius:8px !important;}
+.st-key-neo_results_panel [data-testid="stTextInput"] input,.st-key-neo_results_panel [data-testid="stSelectbox"] > div > div{min-height:34px !important;font-size:11px !important;border-radius:8px !important;}
+.st-key-neo_results_panel [data-testid="stCaptionContainer"]{font-size:9.5px !important;color:#8293A3 !important;}
+.st-key-neo_results_panel [data-testid="stHorizontalBlock"]{gap:8px !important;align-items:end !important;}
+.st-key-neo_chart_row .js-plotly-plot,.st-key-neo_chart_row .plot-container{max-width:100% !important;}
+/* Neumorphism is intentionally subtle: raised panels, inset form controls. */
+.st-key-neo_trend_panel [data-testid="stVerticalBlockBorderWrapper"],.st-key-neo_status_panel [data-testid="stVerticalBlockBorderWrapper"],.st-key-neo_feed_panel [data-testid="stVerticalBlockBorderWrapper"],.st-key-neo_results_panel [data-testid="stVerticalBlockBorderWrapper"],.st-key-neo_attention_panel [data-testid="stVerticalBlockBorderWrapper"]{background:transparent !important;border:0 !important;box-shadow:none !important;}
+@media(max-width:1040px){
+ .neo-kpi-grid{grid-template-columns:repeat(3,minmax(0,1fr));}
+ .st-key-neo_chart_row [data-testid="stHorizontalBlock"],.st-key-neo_lower_row [data-testid="stHorizontalBlock"]{flex-wrap:wrap !important;}
+ .st-key-neo_chart_row [data-testid="stHorizontalBlock"]>[data-testid="stColumn"]{flex:1 1 300px !important;width:auto !important;}
+ .st-key-neo_lower_row [data-testid="stHorizontalBlock"]>[data-testid="stColumn"]{flex:1 1 300px !important;width:auto !important;}
+ .st-key-neo_trend_panel,.st-key-neo_status_panel,.st-key-neo_feed_panel{min-height:225px !important;}
+}
+@media(max-width:760px){
+
+ .neo-kpi-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:9px;}
+ .neo-kpi{min-height:91px;padding:10px;}
+ .neo-kpi strong{font-size:24px;}
+ .neo-dashboard-head{align-items:flex-start;flex-direction:column;gap:9px;}
+ .st-key-neo_chart_row [data-testid="stHorizontalBlock"]>[data-testid="stColumn"],.st-key-neo_lower_row [data-testid="stHorizontalBlock"]>[data-testid="stColumn"]{flex:1 1 100% !important;width:100% !important;}
+ .st-key-neo_trend_panel,.st-key-neo_status_panel,.st-key-neo_feed_panel,.st-key-neo_results_panel,.st-key-neo_attention_panel{min-height:0 !important;}
+}
+@media(max-width:420px){.neo-kpi-grid{grid-template-columns:1fr 1fr;gap:7px;}.neo-kpi-top{font-size:9.5px;}.neo-kpi-icon{width:26px;height:26px;flex-basis:26px;}}
+
+/* Corporate Neumorphism reference: final visual overrides, scoped to dashboard. */
+.st-key-dashboard_workspace{container-type:inline-size;min-width:0;}
+.st-key-dashboard_workspace [data-testid="stVerticalBlock"]{gap:9px;}
+.st-key-dashboard_workspace .neo-welcome{margin:0!important;}
+.st-key-dashboard_workspace .neo-welcome h1{font-size:clamp(21px,2vw,29px)!important;line-height:1.16!important;}
+.st-key-dashboard_workspace .neo-welcome p{font-size:12px!important;color:#49627C!important;}
+.st-key-dashboard_workspace .neo-eyebrow{font-size:10px;letter-spacing:.07em;color:#5F7690;}
+.st-key-dashboard_workspace .neo-kpi-grid{grid-template-columns:repeat(5,minmax(0,1fr));gap:12px;margin:3px 0 5px;padding:2px;}
+.st-key-dashboard_workspace .neo-kpi{display:grid;grid-template-columns:36px minmax(0,1fr);align-items:start;gap:10px;min-height:100px;padding:13px 11px;background:linear-gradient(145deg,#FAFCFF,#E9F1F8);border:1px solid #FFFFFF;border-radius:12px;box-shadow:4px 5px 11px #A8BCCD55,-3px -3px 9px #FFFFFFB0;}
+.st-key-dashboard_workspace .neo-kpi-icon{width:36px;height:36px;border-radius:10px;color:var(--kpi);background:var(--kpi-bg);}
+.st-key-dashboard_workspace .neo-kpi-copy{min-width:0;display:flex;flex-direction:column;align-items:flex-start;}
+.st-key-dashboard_workspace .neo-kpi-copy>span{font-size:11px;line-height:1.24;min-height:14px;font-weight:700;color:#294763;}
+.st-key-dashboard_workspace .neo-kpi strong{font-size:29px;line-height:1.08;margin:4px 0 4px;color:#102D52;}
+.st-key-dashboard_workspace .neo-kpi small{font-size:10px;line-height:1.3;color:#526A82;}
+.st-key-dashboard_workspace .st-key-neo_chart_row,.st-key-dashboard_workspace .st-key-neo_lower_row{margin-top:2px!important;}
+.st-key-dashboard_workspace :is(.st-key-neo_chart_row,.st-key-neo_lower_row) [data-testid="stHorizontalBlock"]{gap:13px!important;align-items:stretch!important;}
+.st-key-dashboard_workspace :is(.st-key-neo_trend_panel,.st-key-neo_status_panel,.st-key-neo_feed_panel,.st-key-neo_results_panel,.st-key-neo_attention_panel){border:1px solid #FDFEFF!important;background:linear-gradient(145deg,#F8FBFE,#EDF3F8)!important;border-radius:13px!important;box-shadow:4px 5px 12px #A8BCCD55,-3px -3px 9px #FFFFFFB0!important;padding:13px!important;height:100%;}
+.st-key-dashboard_workspace :is(.st-key-neo_trend_panel,.st-key-neo_status_panel,.st-key-neo_feed_panel){min-height:285px!important;}
+.st-key-dashboard_workspace :is(.st-key-neo_results_panel,.st-key-neo_attention_panel){min-height:270px!important;}
+.st-key-dashboard_workspace :is(.st-key-neo_chart_row,.st-key-neo_lower_row) [data-testid="stColumn"]>div[data-testid="stVerticalBlock"]{height:100%;}
+/* Some Streamlit releases put the key on the outer block and others on the inner block. Avoid double padding and shadows. */
+.st-key-dashboard_workspace [data-testid="stVerticalBlockBorderWrapper"]:has(>div>div:is(.st-key-neo_trend_panel,.st-key-neo_status_panel,.st-key-neo_feed_panel,.st-key-neo_results_panel,.st-key-neo_attention_panel)){padding:0!important;background:transparent!important;box-shadow:none!important;border:0!important;}
+.st-key-dashboard_workspace [data-testid="stVerticalBlockBorderWrapper"]:has(>div>div:is(.st-key-neo_trend_panel,.st-key-neo_status_panel,.st-key-neo_feed_panel,.st-key-neo_results_panel,.st-key-neo_attention_panel))>div{padding:0!important;}
+.st-key-dashboard_workspace :is(.st-key-neo_trend_panel,.st-key-neo_status_panel,.st-key-neo_feed_panel,.st-key-neo_results_panel,.st-key-neo_attention_panel)>div[data-testid="stVerticalBlock"]{padding:0!important;gap:7px!important;}
+.st-key-dashboard_workspace .neo-panel-title{font-size:14px;font-weight:760;letter-spacing:-.015em;}
+.st-key-dashboard_workspace .neo-panel-sub{font-size:11px;color:#536C84;}
+.st-key-dashboard_workspace .neo-panel-tag{font-size:9px;letter-spacing:.03em;}
+.st-key-dashboard_workspace .neo-feed-row{min-height:42px;gap:8px;}
+.st-key-dashboard_workspace .neo-feed-copy strong{font-size:12px;}
+.st-key-dashboard_workspace .neo-feed-copy span,.st-key-dashboard_workspace .neo-feed-row small{font-size:10px;color:#526B83;}
+.st-key-dashboard_workspace .neo-status-legend>div,.st-key-dashboard_workspace .neo-status-legend b{font-size:10px;}
+.st-key-dashboard_workspace .neo-result-table{font-size:11.5px;min-width:570px;}
+.st-key-dashboard_workspace .neo-table-scroll{width:100%;overflow-x:auto;}
+.st-key-dashboard_workspace .neo-result-table th{font-size:10px;padding:9px 8px;}
+.st-key-dashboard_workspace .neo-result-table td{padding:8px;}
+.st-key-dashboard_workspace .neo-result-table .status-badge{font-size:10px!important;}
+.st-key-dashboard_workspace .neo-attention-number{color:#087852;font-size:34px;}
+.st-key-dashboard_workspace .neo-attention-copy,.st-key-dashboard_workspace .neo-checklist-row{font-size:11px;color:#3D5871;}
+.st-key-dashboard_workspace .st-key-neo_attention_action button{background:linear-gradient(135deg,#12996E,#087B59)!important;border-color:#087B59!important;color:white!important;}
+.st-key-dashboard_workspace :is(.st-key-neo_feed_panel,.st-key-neo_results_panel,.st-key-neo_attention_panel) button{min-height:34px!important;padding:5px 10px!important;}
+.st-key-dashboard_workspace :is(.st-key-neo_feed_panel,.st-key-neo_results_panel,.st-key-neo_attention_panel) button p{font-size:11px!important;}
+@container (max-width:980px){.st-key-dashboard_workspace .neo-kpi{grid-template-columns:30px minmax(0,1fr);gap:6px;padding:10px 8px;}.st-key-dashboard_workspace .neo-kpi-icon{width:30px;height:30px;}.st-key-dashboard_workspace .neo-kpi strong{font-size:25px;}}
+@container (max-width:760px){.st-key-dashboard_workspace .neo-kpi-grid{grid-template-columns:repeat(3,minmax(0,1fr));}.st-key-dashboard_workspace :is(.st-key-neo_chart_row,.st-key-neo_lower_row) [data-testid="stHorizontalBlock"]{flex-wrap:wrap!important;}.st-key-dashboard_workspace :is(.st-key-neo_chart_row,.st-key-neo_lower_row) [data-testid="stHorizontalBlock"]>[data-testid="stColumn"]{flex:1 1 100%!important;width:100%!important;}.st-key-dashboard_workspace :is(.st-key-neo_trend_panel,.st-key-neo_status_panel,.st-key-neo_feed_panel,.st-key-neo_results_panel,.st-key-neo_attention_panel){min-height:0!important;}}
+@container (max-width:440px){.st-key-dashboard_workspace .neo-kpi-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:9px;}}
+
+"""
+
+
+def _neo_dashboard_recent(headers: pd.DataFrame, items: pd.DataFrame) -> pd.DataFrame:
+    """Sort the already scoped snapshot; no additional Sheets reads."""
+    recent = headers.copy()
+    if not recent.empty:
+        recent['_dashboard_time'] = pd.to_datetime(recent.get('last_action_at', recent.get('created_at')), errors='coerce', utc=True)
+        if not items.empty and {'request_id','last_action_at'}.issubset(items.columns):
+            timestamps = items.assign(_activity_time=pd.to_datetime(items['last_action_at'], errors='coerce', utc=True)).groupby('request_id')['_activity_time'].max()
+            recent['_dashboard_time'] = recent['request_id'].map(timestamps).fillna(recent['_dashboard_time'])
+            recent['last_action_at'] = recent['_dashboard_time'].map(lambda t: t.isoformat() if pd.notna(t) else '')
+        fallback = pd.to_datetime(recent.get('created_at'), errors='coerce', utc=True)
+        recent['_dashboard_time'] = recent['_dashboard_time'].fillna(fallback)
+        recent = recent.sort_values('_dashboard_time', ascending=False, na_position='last')
+    return recent
+
+
+def _neo_dashboard_feed(recent: pd.DataFrame) -> None:
+    parts = []
+    for _, row in recent.head(4).iterrows():
+        status = canonical_status(row.get('status', ''))
+        color = '#16815D' if status == STATUS_APPROVED_FINAL else '#B64040' if status == STATUS_REJECTED else '#1765BA'
+        icon, bg = _metric_icon_svg(status_label(status))
+        rid = html.escape(safe_text(row.get('request_id')))
+        title = html.escape(status_label(status))
+        when = html.escape(format_short_date(row.get('last_action_at') or row.get('created_at')))
+        parts.append(f'<div class="neo-feed-row"><div class="neo-feed-icon" style="color:{color};background:{bg}">{icon}</div>'
+                     f'<div class="neo-feed-copy"><strong>{rid}</strong><span>{title}</span></div><small>{when}</small></div>')
+    st.markdown('<div class="neo-feed">'+(''.join(parts) or '<p class="neo-panel-sub">Belum ada aktivitas.</p>')+'</div>', unsafe_allow_html=True)
+
+
+def _neo_dashboard_table(recent: pd.DataFrame) -> None:
+    rows = []
+    for _, row in recent.iterrows():
+        rid = html.escape(safe_text(row.get('request_id')))
+        site = html.escape(safe_text(row.get('site')))
+        status = str(row.get('status', ''))
+        results = row.get('material_results', [])
+        if not isinstance(results, list):
+            results = []
+        fallback = [{'description': row.get('material_description_display', ''), 'status': status, 'item_no': '', 'code': ''}]
+        for result in results or fallback:
+            if not isinstance(result, dict):
+                continue
+            item_status = canonical_status(result.get('status', status))
+            code = material_code_value(result.get('code')) if item_status == STATUS_APPROVED_FINAL else ''
+            if code:
+                result_text, cls = code, 'neo-code-issued'
+            elif item_status == STATUS_APPROVED_FINAL:
+                result_text, cls = 'Belum terbit', 'neo-code-wait'
+            elif item_status == STATUS_REJECTED:
+                result_text, cls = 'Ditolak', 'neo-code-wait'
+            else:
+                result_text, cls = status_label(item_status), 'neo-code-wait'
+            desc = html.escape(safe_text(result.get('description')))
+            item_no = html.escape(str(result.get('item_no', '')))
+            rows.append(f'<tr><td><strong>{rid}</strong><small>Item {item_no or "-"}</small></td>'
+                        f'<td>{desc}</td><td>{site}</td><td>{status_badge_html(item_status)}</td>'
+                        f'<td class="{cls}">{html.escape(result_text)}</td></tr>')
+    if not rows:
+        st.markdown('<div class="bima-empty">Belum ada permintaan pada cakupan akun ini.</div>', unsafe_allow_html=True)
+        return
+    st.markdown('<div class="neo-table-scroll"><table class="neo-result-table"><thead><tr>'
+                '<th>No. Permintaan</th><th>Nama Material</th><th>Area / Site</th><th>Status</th><th>Kode Material SAP</th>'
+                '</tr></thead><tbody>'+''.join(rows)+'</tbody></table></div>', unsafe_allow_html=True)
 
 
 def render_dashboard_page(user: dict, request_service: RequestService, approval_service: ApprovalService) -> None:
     role = normalize_role(str(user.get('role', '')))
     approver = role in APPROVER_ROLES
-    heading_col, action_col = st.columns([3.4, 1.3], gap='medium', vertical_alignment='center')
-    with heading_col:
-        name = html.escape(str(user.get('nama') or user.get('username') or 'Pengguna'))
-        st.markdown(f'<div class="neo-welcome"><div class="neo-eyebrow">WORKSPACE / DASHBOARD</div>'
-                    f'<h1>Selamat datang, {name}</h1><p>Pantau pengajuan, persetujuan, dan hasil kode material dalam satu halaman.</p></div>', unsafe_allow_html=True)
-    with action_col:
-        date_value = html.escape(f'{now_jakarta().day:02d} {INDONESIAN_MONTHS[now_jakarta().month]} {now_jakarta().year}')
-        st.markdown(f'<div class="enterprise-dashboard-date">{date_value}</div>', unsafe_allow_html=True)
-        if approver:
-            if st.button('Buka antrean approval', key='ux_dashboard_approval', type='primary', use_container_width=True, icon=':material/arrow_forward:'):
-                st.session_state['current_page'] = PAGE_APPROVAL
-                st.rerun()
-        elif st.button('Buat permintaan baru', key='ux_dashboard_submit', type='primary', use_container_width=True, icon=':material/add_circle:'):
-            st.session_state['current_page'] = PAGE_REQUEST_FORM
-            st.rerun()
-    if role == ROLE_USER and st.button('Perbarui hasil kode material', key='dashboard_refresh_codes', icon=':material/refresh:'):
-        clear_data_cache(SHEET_REQUESTS)
-        clear_data_cache(SHEET_APPROVALS)
-        st.rerun()
+    st.markdown('<style>'+_DASHBOARD_COMPACT_CSS+'</style>', unsafe_allow_html=True)
+
+    # One authorized snapshot feeds every dashboard component. Do not add
+    # separate worksheet reads for charts, activity, or KPI cards.
     items = request_service.get_scoped_items(user)
     headers = request_service.get_request_headers_df(items=items)
-    m = _neo_dashboard_snapshot(items, headers)
+    recent = _neo_dashboard_recent(headers, items)
+    metrics = _neo_dashboard_snapshot(items, headers)
+
+    name = html.escape(str(user.get('nama') or user.get('username') or 'Pengguna'))
+    today = now_jakarta()
+    date_value = f'{today.day:02d} {INDONESIAN_MONTHS[today.month]} {today.year}'
+    action_label = 'Buka antrean approval' if approver else 'Buat permintaan baru'
+    action_key = 'ux_dashboard_approval' if approver else 'ux_dashboard_submit'
+    action_page = PAGE_APPROVAL if approver else PAGE_REQUEST_FORM
+    action_icon = ':material/arrow_forward:' if approver else ':material/add_circle:'
+
+    heading_col, action_col = st.columns([3.5, 1.15], gap='medium', vertical_alignment='bottom')
+    with heading_col:
+        st.markdown(
+            f'<div class="neo-welcome"><div class="neo-eyebrow">DASHBOARD &nbsp; / &nbsp; {html.escape(date_value)}</div>'
+            f'<h1>Selamat datang, {name}</h1>'
+            '<p>Ringkasan permintaan material, progres persetujuan, dan penerbitan kode SAP.</p></div>',
+            unsafe_allow_html=True,
+        )
+    with action_col:
+        if st.button(action_label, key=action_key, type='primary', use_container_width=True, icon=action_icon):
+            st.session_state['current_page'] = action_page
+            st.rerun()
+
     _neo_metric_grid([
-        ('Total item', compact_number(m['total']), f"{m['requests']} nomor permintaan", '#1765BA'),
-        ('Approved Final', compact_number(m['approved']), 'Item selesai approval L4', '#16815D'),
-        ('Pending Approval', compact_number(m['pending']), 'Item menunggu persetujuan', '#A66C15'),
-        ('Rejected', compact_number(m['rejected']), 'Item ditolak', '#B64040'),
-        ('Kode Material Terbit', compact_number(m['issued']), 'Item final dengan kode', '#176F78'),
+        ('Total Item Material', compact_number(metrics['total']), f"{metrics['requests']} nomor permintaan", '#1765BA'),
+        ('Approved Final', compact_number(metrics['approved']), 'Selesai persetujuan L4', '#16815D'),
+        ('Pending Approval', compact_number(metrics['pending']), 'Masih dalam proses', '#A66C15'),
+        ('Rejected', compact_number(metrics['rejected']), 'Item ditolak', '#B64040'),
+        ('Kode Material Terbit', compact_number(metrics['issued']), 'Kode SAP sudah tersedia', '#176F78'),
     ])
-    st.markdown('<div class="neo-dashboard-gap"></div>', unsafe_allow_html=True)
-    c1, c2 = st.columns([1.45, 1], gap='medium')
-    with c1:
-        with st.container(border=True, key='neo_trend_panel'):
-            section_heading('Tren Permintaan Material', '6 bulan terakhir • jumlah nomor permintaan')
-            st.plotly_chart(_neo_monthly_trend(headers), use_container_width=True, config={'displayModeBar':False})
-    with c2:
-        with st.container(border=True, key='neo_status_panel'):
-            section_heading('Status Approval', 'Distribusi per item material')
-            st.plotly_chart(_neo_status_chart(m['status_counts']), use_container_width=True, config={'displayModeBar':False})
-    if m['missing']:
-        st.markdown(f'<div class="neo-attention"><div><strong>{m["missing"]} item final belum memiliki kode</strong>'
-                    '<span>Data tetap tersimpan. Penerbitan mengikuti validasi sistem dan kewenangan PIC.</span></div></div>', unsafe_allow_html=True)
-    with st.container(border=True, key='neo_activity_panel'):
-        st.markdown('<span class="bima-activity-panel-marker"></span>', unsafe_allow_html=True)
-        section_heading('Aktivitas Terkini', 'Pantau status, rekomendasi, dan kode material setiap permintaan.')
-        activity = request_service.read_activity(user)
-        selected_activity = render_activity_table(activity, 'dashboard_activity', max_rows=RECENT_ACTIVITY_LIMIT)
-    if selected_activity:
-        st.session_state['dashboard_selected_request'] = selected_activity
+
+    with st.container(key='neo_chart_row'):
+        trend_col, status_col, activity_col = st.columns([1.48, 0.96, 1.06], gap='small')
+        with trend_col:
+            with st.container(border=False, key='neo_trend_panel'):
+                st.markdown('<div class="neo-panel-head"><div><div class="neo-panel-title">Tren Permintaan Material</div>'
+                            '<div class="neo-panel-sub">Jumlah permintaan dalam enam bulan terakhir</div></div>'
+                            '<span class="neo-panel-tag">6 BULAN</span></div>', unsafe_allow_html=True)
+                trend = _neo_monthly_trend(headers)
+                trend.update_layout(height=206, showlegend=False, margin=dict(l=12, r=9, t=7, b=13),
+                                    font=dict(size=9, color='#647B91'))
+                trend.update_xaxes(tickfont=dict(size=9), showgrid=False, zeroline=False)
+                trend.update_yaxes(tickfont=dict(size=9), gridcolor='#DCE5ED', zeroline=False)
+                st.plotly_chart(trend, use_container_width=True, config={'displayModeBar': False}, key='neo_trend_graph')
+        with status_col:
+            with st.container(border=False, key='neo_status_panel'):
+                st.markdown('<div class="neo-panel-head"><div><div class="neo-panel-title">Status Approval</div>'
+                            '<div class="neo-panel-sub">Distribusi status per item</div></div></div>', unsafe_allow_html=True)
+                grouped = {
+                    'Approved Final': metrics['approved'],
+                    'Pending': metrics['pending'],
+                    'Rejected': metrics['rejected'],
+                }
+                other = max(0, metrics['total'] - sum(grouped.values()))
+                if other:
+                    grouped['Lainnya'] = other
+                labels = list(grouped.keys())
+                values = list(grouped.values())
+                palette = ['#16815D', '#D5A441', '#C54C4C', '#91A6BC']
+                fig = go.Figure(go.Pie(
+                    labels=labels if metrics['total'] else ['Belum ada data'],
+                    values=values if metrics['total'] else [1],
+                    hole=.70, sort=False,
+                    marker=dict(colors=palette[:len(values)] if metrics['total'] else ['#CEDAE7'],
+                                line=dict(color='#EDF3F8', width=3)),
+                    textinfo='none',
+                    hovertemplate='%{label}: %{value} item<extra></extra>' if metrics['total'] else 'Belum ada data<extra></extra>',
+                ))
+                fig.update_layout(height=150, showlegend=False, margin=dict(l=0, r=0, t=0, b=0),
+                                  paper_bgcolor='rgba(0,0,0,0)', plot_bgcolor='rgba(0,0,0,0)',
+                                  annotations=[dict(text=f'<b>{metrics["total"]}</b><br><span style="font-size:9px">ITEM</span>',
+                                                    x=.5, y=.5, showarrow=False,
+                                                    font=dict(size=17, color='#0B2F5B'))])
+                st.plotly_chart(fig, use_container_width=True, config={'displayModeBar': False}, key='neo_status_graph')
+                legend_html = '<div class="neo-status-legend">' + ''.join(
+                    f'<div><i style="background:{palette[i]}"></i><span>{html.escape(label)}</span><b>{compact_number(value)} · {(100*value/metrics["total"] if metrics["total"] else 0):.0f}%</b></div>'
+                    for i, (label, value) in enumerate(grouped.items())
+                ) + '</div>'
+                st.markdown(legend_html, unsafe_allow_html=True)
+        with activity_col:
+            with st.container(border=False, key='neo_feed_panel'):
+                st.markdown('<div class="neo-panel-head"><div><div class="neo-panel-title">Aktivitas Terbaru</div>'
+                            '<div class="neo-panel-sub">Empat permintaan terakhir</div></div>'
+                            '<span class="neo-panel-tag">TERBARU</span></div>', unsafe_allow_html=True)
+                _neo_dashboard_feed(recent)
+                if st.button('Lihat semua aktivitas', key='neo_feed_all', use_container_width=True):
+                    st.session_state['current_page'] = PAGE_APPROVAL if approver else PAGE_HISTORY
+                    st.rerun()
+
+    with st.container(key='neo_lower_row'):
+        table_col, attention_col = st.columns([3.15, 1.0], gap='small')
+        with table_col:
+            with st.container(border=False, key='neo_results_panel'):
+                st.markdown('<div class="neo-panel-head"><div><div class="neo-panel-title">Daftar Permohonan Terbaru</div>'
+                            '<div class="neo-panel-sub">Status persetujuan dan hasil kode material SAP per item</div></div>'
+                            '<span class="neo-panel-tag">DATA PER ITEM</span></div>', unsafe_allow_html=True)
+                search_col, filter_col = st.columns([2.15, 1.0], gap='small', vertical_alignment='bottom')
+                with search_col:
+                    search = st.text_input('Cari permintaan', placeholder='Cari nomor request, material, atau kode SAP',
+                                           key='neo_results_search', label_visibility='collapsed').strip().casefold()
+                with filter_col:
+                    status_filter = st.selectbox('Status', ['Semua status', 'Approved Final', 'Pending', 'Rejected'],
+                                                 key='neo_results_filter', label_visibility='collapsed')
+                filtered = recent.copy()
+                if not filtered.empty and search:
+                    def _matches_dashboard_row(row):
+                        fields = [row.get('request_id', ''), row.get('material_description_display', ''), row.get('kode_material_display', ''), row.get('site', '')]
+                        fields.extend(str(item.get('description', '')) + ' ' + str(item.get('code', ''))
+                                      for item in row.get('material_results', []) if isinstance(item, dict))
+                        return search in ' '.join(map(str, fields)).casefold()
+                    filtered = filtered[filtered.apply(_matches_dashboard_row, axis=1)]
+                if status_filter != 'Semua status' and not filtered.empty:
+                    filtered = filtered.copy()
+                    def _filter_dashboard_items(results):
+                        if not isinstance(results, list):
+                            return []
+                        selected = []
+                        for result in results:
+                            if not isinstance(result, dict):
+                                continue
+                            item_status = canonical_status(result.get('status', ''))
+                            if status_filter == 'Pending' and item_status.startswith('PENDING_'):
+                                selected.append(result)
+                            elif status_filter == 'Approved Final' and item_status == STATUS_APPROVED_FINAL:
+                                selected.append(result)
+                            elif status_filter == 'Rejected' and item_status == STATUS_REJECTED:
+                                selected.append(result)
+                        return selected
+                    filtered['material_results'] = filtered['material_results'].map(_filter_dashboard_items)
+                    filtered = filtered[filtered['material_results'].map(bool)]
+                page_size = 5
+                pages = max(1, (len(filtered) + page_size - 1) // page_size)
+                if st.session_state.get('neo_results_page', 1) > pages:
+                    st.session_state['neo_results_page'] = 1
+                if pages > 1:
+                    page = st.selectbox('Halaman', list(range(1, pages + 1)), key='neo_results_page')
+                else:
+                    page = 1
+                shown = filtered.iloc[(page - 1) * page_size:page * page_size]
+                _neo_dashboard_table(shown)
+                st.caption(f'{len(filtered)} nomor permintaan · halaman {page} dari {pages}')
+                request_ids = shown.get('request_id', pd.Series(dtype=str)).astype(str).tolist()
+                if request_ids:
+                    detail_col, button_col = st.columns([2.4, 1.0], gap='small', vertical_alignment='bottom')
+                    with detail_col:
+                        selected_request = st.selectbox('Pilih permintaan', request_ids,
+                                                        key='neo_dashboard_detail_choice', label_visibility='collapsed')
+                    with button_col:
+                        if st.button('Lihat detail', key='neo_dashboard_open_detail', use_container_width=True):
+                            st.session_state['dashboard_selected_request'] = selected_request
+        with attention_col:
+            with st.container(border=False, key='neo_attention_panel'):
+                st.markdown('<div class="neo-panel-head"><div><div class="neo-panel-title">Kode Belum Terbit</div>'
+                            '<div class="neo-panel-sub">Perlu pemeriksaan data final</div></div>'
+                            '<span class="neo-panel-tag">SAP</span></div>', unsafe_allow_html=True)
+                st.markdown(f'<div class="neo-attention-number">{compact_number(metrics["missing"])}</div>'
+                            '<div class="neo-panel-sub">Item Approved Final yang belum memiliki kode material.</div>'
+                            '<div class="neo-attention-copy">Periksa kelengkapan atribut, klasifikasi material, dan kemungkinan kode existing sebelum menerbitkan kode baru.</div>'
+                            '<div class="neo-checklist"><div class="neo-checklist-row"><b>✓</b><span>Validasi deskripsi final dan Material Group</span></div>'
+                            '<div class="neo-checklist-row"><b>✓</b><span>Pastikan Inventory Classification sesuai</span></div>'
+                            '<div class="neo-checklist-row"><b>✓</b><span>Periksa kode material existing</span></div></div>',
+                            unsafe_allow_html=True)
+                if approver:
+                    if st.button('Tindak lanjuti', key='neo_attention_action', use_container_width=True, type='primary'):
+                        st.session_state['current_page'] = PAGE_APPROVAL
+                        st.rerun()
+                else:
+                    if st.button('Lihat riwayat', key='neo_attention_action', use_container_width=True, type='primary'):
+                        st.session_state['current_page'] = PAGE_HISTORY
+                        st.rerun()
+                if st.button('Perbarui data', key='dashboard_refresh_codes', icon=':material/refresh:', use_container_width=True):
+                    clear_data_cache(SHEET_REQUESTS)
+                    clear_data_cache(SHEET_APPROVALS)
+                    st.rerun()
+
     selected = st.session_state.get('dashboard_selected_request', '')
-    if selected:
+    if selected and selected in set(headers.get('request_id', pd.Series(dtype=str)).astype(str)):
         detail = request_service.get_scoped_request(selected, user)
-        if detail and selected in set(headers.get('request_id', pd.Series(dtype=str)).astype(str)):
+        if detail:
             with st.container(border=True):
                 section_heading(f'Detail permohonan {selected}')
                 render_request_detail(detail, approval_service.get_history(selected))
             if st.button('Tutup detail', key='dashboard_close_detail'):
                 st.session_state.pop('dashboard_selected_request', None)
                 st.rerun()
+
     with st.expander('Alur persetujuan material', expanded=False):
         render_workflow_overview(ROLE_LEVEL.get(role, 'SUBMITTED'), dashboard=True)
     with st.expander('Analitik lengkap: area dan kelompok material', expanded=False):
-        c3,c4=st.columns(2, gap='medium')
-        with c3:
-            with st.container(border=True):
-                section_heading('Item per Area')
-                st.plotly_chart(area_bar(m['area_counts']), use_container_width=True, config={'displayModeBar':False})
-        with c4:
-            with st.container(border=True):
-                section_heading('Distribusi Material Group')
-                st.plotly_chart(material_group_bar(m['material_group_counts']), use_container_width=True, config={'displayModeBar':False})
-        insights=[]
-        if m['area_counts']:
-            area=max(m['area_counts'], key=m['area_counts'].get)
-            insights.append(f"Area dengan item terbanyak: {area} ({m['area_counts'][area]} item).")
-        if m['material_group_counts']:
-            group=max(m['material_group_counts'], key=m['material_group_counts'].get)
-            insights.append(f"Material Group terbanyak: {group} ({m['material_group_counts'][group]} item).")
-        if m['avg_days'] is not None:
-            insights.append(f"Rata-rata penyelesaian permintaan final: {m['avg_days']:.1f} hari.")
+        area_col, group_col = st.columns(2, gap='medium')
+        with area_col:
+            section_heading('Item per Area')
+            st.plotly_chart(area_bar(metrics['area_counts']), use_container_width=True, config={'displayModeBar': False})
+        with group_col:
+            section_heading('Distribusi Material Group')
+            st.plotly_chart(material_group_bar(metrics['material_group_counts']), use_container_width=True, config={'displayModeBar': False})
+        insights = []
+        if metrics['area_counts']:
+            area = max(metrics['area_counts'], key=metrics['area_counts'].get)
+            insights.append(f"Area dengan item terbanyak: {area} ({metrics['area_counts'][area]} item).")
+        if metrics['material_group_counts']:
+            group = max(metrics['material_group_counts'], key=metrics['material_group_counts'].get)
+            insights.append(f"Material Group terbanyak: {group} ({metrics['material_group_counts'][group]} item).")
+        if metrics['avg_days'] is not None:
+            insights.append(f"Rata-rata penyelesaian permintaan final: {metrics['avg_days']:.1f} hari.")
         insight_card(insights or ['Belum ada data pada cakupan akun ini.'])
 
 
@@ -8907,14 +9238,14 @@ def _inject_sidebar_visibility_fix_css() -> None:
         st.session_state["material_sidebar_open"] = not is_open
         st.rerun()
     visibility = "block" if is_open else "none"
-    offset = "280px" if is_open else "0px"
+    offset = "224px" if is_open else "0px"
     st.markdown("""
     <style>
     /* Native collapse state must not hide the children of our controlled drawer. */
     section[data-testid="stSidebar"] {
       display:__DISPLAY__ !important; position:fixed !important;
       inset:0 auto 0 0 !important; transform:none !important;
-      width:280px !important; min-width:280px !important; max-width:85vw !important;
+      width:224px !important; min-width:224px !important; max-width:85vw !important;
       margin:0 !important; height:100dvh !important;
       visibility:visible !important; opacity:1 !important; z-index:100010 !important;
       background:rgba(245,250,255,.96) !important;
@@ -8923,7 +9254,7 @@ def _inject_sidebar_visibility_fix_css() -> None:
     }
     section[data-testid="stSidebar"] > div:first-child {
       position:relative !important; transform:none !important;
-      height:100% !important; padding:72px 14px 24px !important;
+      height:100% !important; padding:54px 11px 18px !important;
       overflow-y:auto !important; background:transparent !important;
     }
     section[data-testid="stSidebar"] [data-testid="stSidebarContent"],
@@ -8938,10 +9269,10 @@ def _inject_sidebar_visibility_fix_css() -> None:
     /* This is a real Streamlit button, always mounted outside the drawer. */
     .st-key-material_sidebar_toggle {
       position:fixed !important; top:12px !important; left:16px !important;
-      width:240px !important; max-width:74vw !important; z-index:100020 !important;
+      width:196px !important; max-width:74vw !important; z-index:100020 !important;
     }
     .st-key-material_sidebar_toggle button {
-      min-height:42px !important; width:100% !important; color:#164b73 !important;
+      min-height:34px !important; width:100% !important; color:#164b73 !important;
       background:#ffffff !important; border:1px solid #bdd5e7 !important;
       border-radius:12px !important; box-shadow:0 4px 14px #164b7312 !important;
     }
@@ -8960,7 +9291,7 @@ def _inject_sidebar_visibility_fix_css() -> None:
     .bima-sidebar-bottom-brand {position:relative !important;margin-top:28px !important;}
     @media(max-width:820px) {
       [data-testid="stMain"], section.main {margin-left:0 !important;width:100% !important;}
-      section[data-testid="stSidebar"] {min-width:0 !important;width:min(280px,85vw) !important;}
+      section[data-testid="stSidebar"] {min-width:0 !important;width:min(224px,85vw) !important;}
     }
     </style>
     """.replace("__DISPLAY__", visibility).replace("__OFFSET__", offset), unsafe_allow_html=True)
@@ -9025,11 +9356,50 @@ div[data-testid="stVerticalBlockBorderWrapper"]:has(.ux-activity-card-marker):no
 @media(max-width:820px){.neo-kpi-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;}.neo-kpi{min-height:115px;padding:12px;}.neo-welcome{margin:0 0 10px;}.st-key-neo_trend_panel,.st-key-neo_status_panel{min-height:0;}}
 @media(max-width:400px){.neo-kpi-grid{grid-template-columns:1fr;}}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{transition:none !important;animation:none !important;}}
+
+/* Final corporate layout: one sidebar geometry and smaller controls across pages. */
+[data-testid="stMainBlockContainer"]{padding:0 20px 32px!important;max-width:1680px!important;margin:0 auto!important;}
+.st-key-corporate_header{position:relative!important;top:auto!important;margin:0 -20px 12px!important;padding:9px 20px!important;min-height:62px!important;border-bottom:1px solid #D5E1ED!important;background:linear-gradient(180deg,#F9FCFF,#EFF5FA)!important;box-shadow:0 3px 10px #9EB2C322!important;}
+.enterprise-responsive-header{min-height:42px!important;gap:14px!important;}
+.enterprise-header-brand{gap:3px!important;}
+.enterprise-system-logo{width:32px;height:32px;flex:0 0 32px;color:#0A8D82;}
+.enterprise-system-logo svg{width:100%;height:100%;}
+.enterprise-header-brand strong{font-size:18px!important;letter-spacing:-.015em!important;text-transform:none!important;}
+.enterprise-header-brand span{font-size:11px!important;}
+.enterprise-responsive-header .enterprise-company-logos{flex:0 1 240px!important;min-height:40px!important;gap:12px!important;}
+.enterprise-pelindo-logo{width:124px!important;height:39px!important;}.enterprise-danantara-logo{width:95px!important;height:32px!important;}.enterprise-logo-separator{height:25px!important;}
+section[data-testid="stSidebar"]{width:224px!important;min-width:224px!important;max-width:85vw!important;}
+section[data-testid="stSidebar"]>div:first-child{padding:54px 10px 16px!important;background:linear-gradient(160deg,#0A2C55 0%,#0C4778 67%,#09688C 100%)!important;}
+section[data-testid="stSidebar"] [data-testid="stSidebarContent"],section[data-testid="stSidebar"] [data-testid="stSidebarUserContent"]{padding:0!important;}
+section[data-testid="stSidebar"] [data-testid="stVerticalBlock"]{gap:7px!important;}
+section[data-testid="stSidebar"] .liquid-sidebar-brand{padding:10px 7px!important;margin:0 0 6px!important;gap:7px!important;border-radius:9px!important;}
+section[data-testid="stSidebar"] .liquid-sidebar-brand img{height:30px!important;max-width:46%!important;}
+section[data-testid="stSidebar"] .enterprise-sidebar-profile{padding:9px 8px!important;min-height:52px!important;gap:8px!important;margin-bottom:4px!important;border-radius:10px!important;}
+section[data-testid="stSidebar"] .enterprise-avatar{width:32px!important;height:32px!important;min-width:32px!important;font-size:12px!important;}
+section[data-testid="stSidebar"] .enterprise-profile-meta strong{font-size:12px!important;}section[data-testid="stSidebar"] .enterprise-profile-meta span{font-size:10px!important;}
+section[data-testid="stSidebar"] .enterprise-sidebar-divider{margin:8px 3px!important;}
+section[data-testid="stSidebar"] .bima-sidebar-title{margin:2px 8px 4px!important;font-size:10px!important;}
+section[data-testid="stSidebar"] [data-testid="stButton"]{margin:0!important;}
+section[data-testid="stSidebar"] [data-testid="stButton"] button{height:auto!important;min-height:38px!important;padding:7px 10px!important;border-radius:8px!important;justify-content:flex-start!important;text-align:left!important;}
+section[data-testid="stSidebar"] [data-testid="stButton"] button p{font-size:12px!important;line-height:1.35!important;}
+section[data-testid="stSidebar"] [data-testid="stButton"] button>div{justify-content:flex-start!important;}
+section[data-testid="stSidebar"] [data-testid="stPopover"] button{min-height:35px!important;padding:5px 9px!important;}
+section[data-testid="stSidebar"] .bima-sidebar-bottom-brand{margin:24px 7px 4px!important;}
+section[data-testid="stSidebar"] .bima-sidebar-bottom-brand strong{font-size:14px!important;margin-bottom:4px!important;}
+section[data-testid="stSidebar"] .bima-sidebar-bottom-brand span,section[data-testid="stSidebar"] .bima-sidebar-bottom-brand small{font-size:10px!important;}
+.st-key-material_sidebar_toggle{left:12px!important;top:10px!important;width:196px!important;}
+.st-key-material_sidebar_toggle button{min-height:34px!important;border-radius:8px!important;box-shadow:none!important;background:#194B78!important;}
+.st-key-material_sidebar_toggle button p{font-size:11px!important;}
+/* The closed drawer toggle must not cover the corporate title. */
+@media(max-width:820px){section[data-testid="stSidebar"]{min-width:0!important;width:min(224px,85vw)!important;}[data-testid="stMainBlockContainer"]{padding:52px 12px 25px!important;}.st-key-corporate_header{margin:0 -12px 10px!important;padding:10px 12px!important;}.enterprise-responsive-header{flex-direction:row!important;align-items:center!important;}.enterprise-responsive-header .enterprise-header-brand{padding-left:0!important;}.enterprise-header-brand strong{font-size:15px!important;}.enterprise-header-brand span{font-size:10px!important;}.enterprise-responsive-header .enterprise-company-logos{flex:0 1 135px!important;}.enterprise-pelindo-logo{width:75px!important;height:30px!important;}.enterprise-danantara-logo{width:53px!important;height:24px!important;}}
+
 """
 
 
 def _inject_corporate_neo_css() -> None:
-    st.markdown('<style>'+_CORPORATE_NEO_CSS+'</style>', unsafe_allow_html=True)
+    closed = not st.session_state.get('material_sidebar_open', True)
+    offset_css = '@media(min-width:821px){[data-testid="stMainBlockContainer"]{padding-top:48px!important;}}' if closed else ''
+    st.markdown('<style>'+_CORPORATE_NEO_CSS+offset_css+'</style>', unsafe_allow_html=True)
 
 
 def _render_login() -> None:
@@ -9041,7 +9411,7 @@ def _render_login() -> None:
     [data-testid="stSidebar"]{display:none !important;}
     [data-testid="stAppViewContainer"], [data-testid="stMain"]{background:#E8EFF6 !important;min-height:100vh;}
     [data-testid="stMainBlockContainer"]{max-width:1350px !important;margin:0 auto !important;padding:clamp(30px,7vh,90px) 32px 35px !important;}
-    .neo-login-hero{position:relative;isolation:isolate;display:flex;flex-direction:column;justify-content:space-between;min-height:550px;padding:32px;color:#FFFFFF;border-radius:26px;overflow:hidden;background:linear-gradient(150deg,#092D56E8,#0B4D8090 55%,#062D55E6),url('__BG__') center center/cover no-repeat;box-shadow:9px 9px 22px #B4C5D6,-7px -7px 20px #FFFFFFB0;border:1px solid #FFFFFF80;}
+    .neo-login-hero{position:relative;isolation:isolate;display:flex;flex-direction:column;justify-content:space-between;min-height:510px;padding:32px;color:#FFFFFF;border-radius:26px;overflow:hidden;background:linear-gradient(150deg,#092D5666,#0B4D8015 45%,#062D55CD),url('__BG__') center center/cover no-repeat;box-shadow:9px 9px 22px #B4C5D6,-7px -7px 20px #FFFFFFB0;border:1px solid #FFFFFF80;}
     .neo-login-hero::after{content:'';position:absolute;bottom:0;right:-8%;width:75%;height:9px;transform:skewX(-35deg);background:#D5A441;z-index:-1;}
     .neo-login-logos{display:flex;align-items:center;gap:16px;background:#F7FAFD;border-radius:13px;padding:13px 17px;align-self:flex-start;max-width:100%;}
     .neo-login-logos img:first-child{width:125px;max-width:42%;height:44px;object-fit:contain;}
@@ -9051,7 +9421,7 @@ def _render_login() -> None:
     .neo-login-hero h1{color:#FFFFFF !important;font-size:clamp(29px,4vw,50px) !important;line-height:1.08 !important;letter-spacing:-.025em;margin:13px 0 !important;padding:0 !important;}
     .neo-login-hero p{color:#EDF5FD !important;font-size:15px;line-height:1.6;max-width:390px;}
     .neo-login-hero-foot{border-top:1px solid #FFFFFF45;padding-top:16px;color:#DBEAF7;font-size:11px;letter-spacing:.05em;}
-    [data-testid="stForm"]{max-width:490px !important;margin:0 auto !important;background:#EDF3F8 !important;border:1px solid #FFFFFF !important;border-radius:23px !important;padding:34px 31px !important;box-shadow:8px 8px 20px #BFCCD9A0,-7px -7px 18px #FFFFFFC0 !important;backdrop-filter:none !important;}
+    [data-testid="stForm"]{max-width:490px !important;margin:0 auto !important;background:#EDF3F8 !important;border:1px solid #FFFFFF !important;border-radius:23px !important;padding:34px 31px !important;box-shadow:6px 6px 16px #BFCCD980,-5px -5px 14px #FFFFFFC0 !important;backdrop-filter:none !important;}
     .login-card-title{text-align:left !important;margin-bottom:20px !important;}
     .login-card-title .eyebrow{color:#526B83 !important;font-size:11px !important;letter-spacing:.12em !important;}
     .login-card-title h1{font-size:30px !important;line-height:1.17;color:#0B2F5B !important;letter-spacing:-.025em;margin:8px 0 !important;}
@@ -9258,7 +9628,8 @@ def _render_app() -> None:
         _logout(user)
     render_mobile_navigation(user, str(st.session_state.get('current_page', PAGE_DASHBOARD)))
 
-    dashboard_slot = st.container() if current_page == PAGE_DASHBOARD else None
+    dashboard_slot = st.container(key="dashboard_workspace") if current_page == PAGE_DASHBOARD else None
+    approval_slot = st.container(key="approval_workspace") if current_page == PAGE_APPROVAL else None
     render_final_code_sync(user, request_service)
     if normalize_role(user.get("role", "")) == ROLE_L3:
         outcomes = st.session_state.pop("batch_material_outcomes_v2", [])
@@ -9277,7 +9648,8 @@ def _render_app() -> None:
         elif page == PAGE_REQUEST_FORM:
             render_request_form_page(user, request_service, approval_service)
         elif page == PAGE_APPROVAL:
-            render_approval_page(user, request_service, approval_service)
+            with approval_slot:
+                render_approval_page(user, request_service, approval_service)
         elif page == PAGE_HISTORY:
             render_request_history_page(user, request_service, approval_service)
         elif page == PAGE_DOCUMENTS:
