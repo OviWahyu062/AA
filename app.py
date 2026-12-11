@@ -5410,8 +5410,8 @@ def render_sidebar(user: dict, current_page: str, notification_count: int = 0) -
             st.session_state['current_page'] = PAGE_APPROVAL if approver else PAGE_HISTORY
             st.rerun()
 
-        st.markdown('<div class="enterprise-sidebar-divider"></div>', unsafe_allow_html=True)
-        st.markdown('<div class="bima-sidebar-title">MENU UTAMA</div>', unsafe_allow_html=True)
+        st.markdown('<div class="neo-sidebar-menu-heading"><div class="enterprise-sidebar-divider"></div>'
+                    '<div class="bima-sidebar-title">MENU UTAMA</div></div>', unsafe_allow_html=True)
         new_page = current_page
         for page in menu_for_role(str(user.get('role', ''))):
             if _nav_button(PAGE_LABELS[page], PAGE_ICONS[page], f'nav_{page}', page == current_page):
@@ -6092,7 +6092,7 @@ _DASHBOARD_COMPACT_CSS = r"""
 .st-key-neo_chart_row,.st-key-neo_lower_row{margin-top:7px !important;}
 .st-key-neo_chart_row [data-testid="stHorizontalBlock"],.st-key-neo_lower_row [data-testid="stHorizontalBlock"]{align-items:stretch !important;gap:12px !important;}
 .st-key-neo_chart_row [data-testid="stColumn"],.st-key-neo_lower_row [data-testid="stColumn"]{min-width:0 !important;display:flex !important;flex-direction:column !important;}
-.st-key-neo_trend_panel,.st-key-neo_status_panel,.st-key-neo_feed_panel,.st-key-neo_results_panel,.st-key-neo_attention_panel{height:100% !important;min-width:0 !important;background:#EDF3F8 !important;border:1px solid #F8FBFF !important;box-shadow:4px 4px 11px #BFCCD970,-4px -4px 10px #FFFFFFB5 !important;border-radius:14px !important;padding:12px 13px !important;}
+.st-key-neo_trend_panel,.st-key-neo_status_panel,.st-key-neo_feed_panel,.st-key-neo_results_panel,.st-key-neo_attention_panel{height:auto !important;min-width:0 !important;background:#EDF3F8 !important;border:1px solid #F8FBFF !important;box-shadow:4px 4px 11px #BFCCD970,-4px -4px 10px #FFFFFFB5 !important;border-radius:14px !important;padding:12px 13px !important;}
 .st-key-neo_trend_panel,.st-key-neo_status_panel,.st-key-neo_feed_panel{min-height:248px !important;}
 .st-key-neo_results_panel,.st-key-neo_attention_panel{min-height:275px !important;}
 .st-key-neo_chart_row [data-testid="stVerticalBlock"],.st-key-neo_lower_row [data-testid="stVerticalBlock"]{gap:7px !important;}
@@ -6100,7 +6100,7 @@ _DASHBOARD_COMPACT_CSS = r"""
 .neo-panel-title{font-size:13px;font-weight:770;color:#0B2F5B;line-height:1.3;}
 .neo-panel-sub{font-size:10px;color:#73879B;line-height:1.35;margin-top:2px;}
 .neo-panel-tag{font-size:9px;font-weight:700;color:#526F89;background:#E2EAF2;border:1px solid #D4DFE9;border-radius:20px;padding:4px 7px;white-space:nowrap;}
-.neo-status-legend{display:grid;gap:4px;margin:-1px 0 1px;} .neo-status-legend>div{display:grid;grid-template-columns:8px minmax(0,1fr) auto;align-items:center;gap:6px;font-size:9px;color:#60778D;line-height:1.2;} .neo-status-legend i{width:7px;height:7px;border-radius:50%;display:block;} .neo-status-legend b{font-size:9px;color:#25445F;font-weight:750;}
+.neo-status-legend{display:grid;gap:4px;margin:4px 0 2px;} .neo-status-legend>div{display:grid;grid-template-columns:8px minmax(0,1fr) auto;align-items:center;gap:6px;font-size:9px;color:#60778D;line-height:1.2;} .neo-status-legend i{width:7px;height:7px;border-radius:50%;display:block;} .neo-status-legend b{font-size:9px;color:#25445F;font-weight:750;}
 .neo-feed{margin-top:6px;}
 .neo-feed-row{display:flex;align-items:center;gap:8px;min-height:37px;padding:5px 0;border-bottom:1px solid #DDE6EF;}
 .neo-feed-row:last-child{border-bottom:0;}
@@ -6170,10 +6170,10 @@ _DASHBOARD_COMPACT_CSS = r"""
 .st-key-dashboard_workspace .neo-kpi small{font-size:10px;line-height:1.3;color:#526A82;}
 .st-key-dashboard_workspace .st-key-neo_chart_row,.st-key-dashboard_workspace .st-key-neo_lower_row{margin-top:2px!important;}
 .st-key-dashboard_workspace :is(.st-key-neo_chart_row,.st-key-neo_lower_row) [data-testid="stHorizontalBlock"]{gap:13px!important;align-items:stretch!important;}
-.st-key-dashboard_workspace :is(.st-key-neo_trend_panel,.st-key-neo_status_panel,.st-key-neo_feed_panel,.st-key-neo_results_panel,.st-key-neo_attention_panel){border:1px solid #FDFEFF!important;background:linear-gradient(145deg,#F8FBFE,#EDF3F8)!important;border-radius:13px!important;box-shadow:4px 5px 12px #A8BCCD55,-3px -3px 9px #FFFFFFB0!important;padding:13px!important;height:100%;}
+.st-key-dashboard_workspace :is(.st-key-neo_trend_panel,.st-key-neo_status_panel,.st-key-neo_feed_panel,.st-key-neo_results_panel,.st-key-neo_attention_panel){border:1px solid #FDFEFF!important;background:linear-gradient(145deg,#F8FBFE,#EDF3F8)!important;border-radius:13px!important;box-shadow:4px 5px 12px #A8BCCD55,-3px -3px 9px #FFFFFFB0!important;padding:15px!important;height:auto!important;}
 .st-key-dashboard_workspace :is(.st-key-neo_trend_panel,.st-key-neo_status_panel,.st-key-neo_feed_panel){min-height:285px!important;}
 .st-key-dashboard_workspace :is(.st-key-neo_results_panel,.st-key-neo_attention_panel){min-height:270px!important;}
-.st-key-dashboard_workspace :is(.st-key-neo_chart_row,.st-key-neo_lower_row) [data-testid="stColumn"]>div[data-testid="stVerticalBlock"]{height:100%;}
+.st-key-dashboard_workspace :is(.st-key-neo_chart_row,.st-key-neo_lower_row) [data-testid="stColumn"]>div[data-testid="stVerticalBlock"]{height:auto!important;min-height:0;}
 /* Some Streamlit releases put the key on the outer block and others on the inner block. Avoid double padding and shadows. */
 .st-key-dashboard_workspace [data-testid="stVerticalBlockBorderWrapper"]:has(>div>div:is(.st-key-neo_trend_panel,.st-key-neo_status_panel,.st-key-neo_feed_panel,.st-key-neo_results_panel,.st-key-neo_attention_panel)){padding:0!important;background:transparent!important;box-shadow:none!important;border:0!important;}
 .st-key-dashboard_workspace [data-testid="stVerticalBlockBorderWrapper"]:has(>div>div:is(.st-key-neo_trend_panel,.st-key-neo_status_panel,.st-key-neo_feed_panel,.st-key-neo_results_panel,.st-key-neo_attention_panel))>div{padding:0!important;}
@@ -6198,6 +6198,46 @@ _DASHBOARD_COMPACT_CSS = r"""
 @container (max-width:980px){.st-key-dashboard_workspace .neo-kpi{grid-template-columns:30px minmax(0,1fr);gap:6px;padding:10px 8px;}.st-key-dashboard_workspace .neo-kpi-icon{width:30px;height:30px;}.st-key-dashboard_workspace .neo-kpi strong{font-size:25px;}}
 @container (max-width:760px){.st-key-dashboard_workspace .neo-kpi-grid{grid-template-columns:repeat(3,minmax(0,1fr));}.st-key-dashboard_workspace :is(.st-key-neo_chart_row,.st-key-neo_lower_row) [data-testid="stHorizontalBlock"]{flex-wrap:wrap!important;}.st-key-dashboard_workspace :is(.st-key-neo_chart_row,.st-key-neo_lower_row) [data-testid="stHorizontalBlock"]>[data-testid="stColumn"]{flex:1 1 100%!important;width:100%!important;}.st-key-dashboard_workspace :is(.st-key-neo_trend_panel,.st-key-neo_status_panel,.st-key-neo_feed_panel,.st-key-neo_results_panel,.st-key-neo_attention_panel){min-height:0!important;}}
 @container (max-width:440px){.st-key-dashboard_workspace .neo-kpi-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:9px;}}
+
+/* Layout correction: keep content in normal flow and reserve space for every label. */
+.st-key-dashboard_workspace {min-width:0!important;}
+.st-key-dashboard_workspace [data-testid="stVerticalBlock"] {gap:12px!important;min-width:0!important;}
+.st-key-dashboard_workspace :is([data-testid="stElementContainer"],.element-container) {flex-shrink:0!important;min-width:0!important;}
+.st-key-dashboard_workspace :is(.st-key-neo_chart_row,.st-key-neo_lower_row) [data-testid="stColumn"] {height:auto!important;min-width:0!important;}
+.st-key-dashboard_workspace :is(.st-key-neo_trend_panel,.st-key-neo_status_panel,.st-key-neo_feed_panel,.st-key-neo_results_panel,.st-key-neo_attention_panel) {height:auto!important;box-sizing:border-box!important;min-width:0!important;padding:15px!important;}
+.st-key-dashboard_workspace :is(.st-key-neo_trend_panel,.st-key-neo_status_panel,.st-key-neo_feed_panel,.st-key-neo_results_panel,.st-key-neo_attention_panel)>div[data-testid="stVerticalBlock"] {gap:12px!important;height:auto!important;}
+.st-key-dashboard_workspace .neo-panel-head {display:flex!important;flex-wrap:wrap;align-items:flex-start;gap:6px 10px;min-height:0!important;height:auto!important;margin:0!important;padding:0 0 9px!important;}
+.st-key-dashboard_workspace .neo-panel-head>div {flex:1 1 120px;min-width:0;}
+.st-key-dashboard_workspace .neo-panel-title {font-size:14px;line-height:1.45!important;overflow-wrap:anywhere;}
+.st-key-dashboard_workspace .neo-panel-sub {font-size:11px;line-height:1.5!important;margin:3px 0 0!important;overflow-wrap:anywhere;}
+.st-key-dashboard_workspace .neo-panel-tag {flex:0 0 auto;max-width:100%;white-space:normal;line-height:1.35;}
+.st-key-dashboard_workspace .st-key-neo_results_panel [data-testid="stHorizontalBlock"] {align-items:center!important;gap:10px!important;margin:0!important;}
+.st-key-dashboard_workspace .st-key-neo_results_panel :is([data-testid="stTextInput"],[data-testid="stSelectbox"]) {margin:0!important;min-width:0!important;}
+.st-key-dashboard_workspace .st-key-neo_results_panel [data-testid="stWidgetLabel"]:has(+div) {flex-shrink:0!important;}
+.st-key-dashboard_workspace .neo-table-scroll {display:block!important;max-width:100%;overflow-x:auto!important;margin:4px 0 0!important;}
+.st-key-dashboard_workspace .neo-result-table {width:100%;min-width:570px;table-layout:auto;border-collapse:collapse;line-height:1.5!important;}
+.st-key-dashboard_workspace .neo-result-table :is(th,td) {padding:9px 10px!important;vertical-align:middle!important;}
+.st-key-dashboard_workspace .neo-result-table th {white-space:normal!important;}
+.st-key-dashboard_workspace .neo-result-table td:nth-child(2),.st-key-dashboard_workspace .neo-result-table td:nth-child(3) {overflow-wrap:anywhere;}
+.st-key-dashboard_workspace .neo-result-table .status-badge {line-height:1.4!important;}
+.st-key-dashboard_workspace .st-key-neo_table_footer {margin:0!important;padding:4px 0 8px!important;border-bottom:1px solid #D8E3ED;}
+.st-key-dashboard_workspace .neo-page-info {font-size:11px;line-height:1.5;color:#49647E;overflow-wrap:anywhere;}
+.st-key-dashboard_workspace .neo-page-info span {display:block;color:#526B83;font-size:10px;margin-top:2px;}
+.st-key-dashboard_workspace .st-key-neo_table_footer button {min-height:32px!important;box-shadow:none!important;}
+.st-key-dashboard_workspace .st-key-neo_attention_action button :is(p,span) {color:#FFFFFF!important;}
+.st-key-dashboard_workspace .neo-checklist {margin:12px 0!important;gap:9px;}
+.st-key-dashboard_workspace .neo-checklist-row {line-height:1.5!important;}
+.st-key-dashboard_workspace .neo-attention-copy {line-height:1.55!important;}
+.st-key-dashboard_workspace .neo-feed-row small {max-width:40%;white-space:normal;overflow-wrap:anywhere;text-align:right;}
+@container (max-width:980px) {
+ .st-key-dashboard_workspace .st-key-neo_lower_row [data-testid="stHorizontalBlock"]:has(>[data-testid="stColumn"] .st-key-neo_attention_panel) {flex-wrap:wrap!important;}
+ .st-key-dashboard_workspace .st-key-neo_lower_row [data-testid="stHorizontalBlock"]:has(>[data-testid="stColumn"] .st-key-neo_attention_panel)>[data-testid="stColumn"] {flex:1 1 100%!important;width:100%!important;}
+}
+@container (max-width:760px) {
+ .st-key-dashboard_workspace .st-key-neo_table_footer [data-testid="stHorizontalBlock"] {flex-wrap:nowrap!important;}
+ .st-key-dashboard_workspace .st-key-neo_table_footer [data-testid="stHorizontalBlock"]>[data-testid="stColumn"] {flex:1 1 0!important;width:auto!important;}
+ .st-key-dashboard_workspace .st-key-neo_table_footer [data-testid="stHorizontalBlock"]>[data-testid="stColumn"]:first-child {flex:3 1 0!important;}
+}
 
 """
 
@@ -6409,15 +6449,28 @@ def render_dashboard_page(user: dict, request_service: RequestService, approval_
                     filtered = filtered[filtered['material_results'].map(bool)]
                 page_size = 5
                 pages = max(1, (len(filtered) + page_size - 1) // page_size)
-                if st.session_state.get('neo_results_page', 1) > pages:
-                    st.session_state['neo_results_page'] = 1
-                if pages > 1:
-                    page = st.selectbox('Halaman', list(range(1, pages + 1)), key='neo_results_page')
-                else:
-                    page = 1
+                # Pagination is a footer, not a full-width input above the table.
+                filter_signature = (search, status_filter)
+                if st.session_state.get('neo_pagination_filter') != filter_signature:
+                    st.session_state['neo_page_index'] = 1
+                    st.session_state['neo_pagination_filter'] = filter_signature
+                page = max(1, min(pages, int(st.session_state.get('neo_page_index', 1))))
+                st.session_state['neo_page_index'] = page
                 shown = filtered.iloc[(page - 1) * page_size:page * page_size]
                 _neo_dashboard_table(shown)
-                st.caption(f'{len(filtered)} nomor permintaan · halaman {page} dari {pages}')
+                with st.container(key='neo_table_footer'):
+                    info_col, prev_col, next_col = st.columns([3.6, 1, 1], gap='small', vertical_alignment='center')
+                    with info_col:
+                        first = (page - 1) * page_size + 1 if len(filtered) else 0
+                        last = min(page * page_size, len(filtered))
+                        st.markdown(f'<div class="neo-page-info">Menampilkan {first}–{last} dari {len(filtered)} permintaan'
+                                    f'<span>Halaman {page} dari {pages}</span></div>', unsafe_allow_html=True)
+                    with prev_col:
+                        st.button('‹', key='neo_page_prev', help='Halaman sebelumnya', disabled=page <= 1,
+                                  use_container_width=True, on_click=lambda: st.session_state.update(neo_page_index=page-1))
+                    with next_col:
+                        st.button('›', key='neo_page_next', help='Halaman selanjutnya', disabled=page >= pages,
+                                  use_container_width=True, on_click=lambda: st.session_state.update(neo_page_index=page+1))
                 request_ids = shown.get('request_id', pd.Series(dtype=str)).astype(str).tolist()
                 if request_ids:
                     detail_col, button_col = st.columns([2.4, 1.0], gap='small', vertical_alignment='bottom')
@@ -9392,6 +9445,17 @@ section[data-testid="stSidebar"] .bima-sidebar-bottom-brand span,section[data-te
 .st-key-material_sidebar_toggle button p{font-size:11px!important;}
 /* The closed drawer toggle must not cover the corporate title. */
 @media(max-width:820px){section[data-testid="stSidebar"]{min-width:0!important;width:min(224px,85vw)!important;}[data-testid="stMainBlockContainer"]{padding:52px 12px 25px!important;}.st-key-corporate_header{margin:0 -12px 10px!important;padding:10px 12px!important;}.enterprise-responsive-header{flex-direction:row!important;align-items:center!important;}.enterprise-responsive-header .enterprise-header-brand{padding-left:0!important;}.enterprise-header-brand strong{font-size:15px!important;}.enterprise-header-brand span{font-size:10px!important;}.enterprise-responsive-header .enterprise-company-logos{flex:0 1 135px!important;}.enterprise-pelindo-logo{width:75px!important;height:30px!important;}.enterprise-danantara-logo{width:53px!important;height:24px!important;}}
+
+/* Sidebar: reserve physical space for section titles and navigation. */
+section[data-testid="stSidebar"] [data-testid="stVerticalBlock"]{gap:9px!important;min-height:0;}
+section[data-testid="stSidebar"] :is([data-testid="stElementContainer"],.element-container){flex-shrink:0!important;min-width:0!important;}
+section[data-testid="stSidebar"] .neo-sidebar-menu-heading{display:block!important;height:auto!important;padding:6px 0 5px!important;margin:0!important;}
+section[data-testid="stSidebar"] .neo-sidebar-menu-heading .enterprise-sidebar-divider{height:1px!important;margin:0 3px 11px!important;}
+section[data-testid="stSidebar"] .neo-sidebar-menu-heading .bima-sidebar-title{display:block!important;position:static!important;height:auto!important;min-height:16px!important;line-height:1.6!important;margin:0 8px!important;padding:0!important;}
+section[data-testid="stSidebar"] .liquid-sidebar-brand{margin:0 0 3px!important;}
+section[data-testid="stSidebar"] .enterprise-sidebar-profile{margin:0!important;}
+.st-key-material_sidebar_toggle button{background:#F0F5FA!important;color:#123C64!important;box-shadow:0 2px 6px #051C3940!important;}
+.st-key-material_sidebar_toggle button :is(p,span){color:#123C64!important;}
 
 """
 
