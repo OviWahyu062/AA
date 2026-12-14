@@ -741,30 +741,31 @@ def is_approver(role: str) -> bool:
 
 def _area_key(value: Any) -> str:
     """Normalize whitespace/case only; never infer an area from a partial match."""
-    return " ".join(str(value or "").strip().casefold().split())
+    key = " ".join(str(value if value is not None else "").strip().casefold().split())
+    return "" if key in {"nan", "none", "null", "<na>", "nat", "-"} else key
 
 
 def _trusted_area_user(user: dict[str, Any], fresh: bool = False) -> dict[str, str]:
-    """Read server-side account mapping; do not trust area/role from session or URL."""
+    """Verify account role before applying area-specific or central permissions."""
     role = normalize_role(str(user.get("role", "")))
-    if role not in {ROLE_L1, ROLE_L4}:
-        return dict(user)
     username = str(user.get("username", "")).strip()
     account = get_user(username, fresh=fresh)
-    if not account or normalize_role(account.get("role", "")) != role:
-        raise PermissionError("Identitas akun approval tidak valid. Silakan login kembali.")
-    if not _area_key(account.get("area", "")):
+    if not account or role not in ALL_ROLES or normalize_role(account.get("role", "")) != role:
+        raise PermissionError("Identitas atau peran akun berubah. Silakan login kembali.")
+    if str(account.get("status_akun", "")).strip().casefold() in {"inactive", "nonaktif", "0", "false", "disabled"}:
+        raise PermissionError("Akun pengguna tidak aktif. Hubungi administrator sistem.")
+    if role in {ROLE_L1, ROLE_L4} and not _area_key(account.get("area", "")):
         raise PermissionError("Area akun PIC/Manager belum dikonfigurasi di Data Username + Password.")
     return account
 
 
-def _site_area_lookup() -> dict[str, str]:
+def _site_area_lookup(fresh: bool = False) -> dict[str, str]:
     """Resolve Site Pengaju using existing Master Area Site mapping, if present."""
     if not worksheet_exists(SHEET_AREA_SITE):
         return {}
     result: dict[str, str] = {}
     ambiguous: set[str] = set()
-    for raw in read_records(SHEET_AREA_SITE):
+    for raw in read_records(SHEET_AREA_SITE, fresh=fresh):
         row = {normalize_header(k): v for k, v in raw.items()}
         if str(row.get("active", "")).strip().casefold() in {"false", "0", "no", "nonaktif", "inactive"}:
             continue
@@ -789,14 +790,18 @@ def _request_area_key(row: dict[str, Any], site_mapping: dict[str, str]) -> str:
     site_code = _area_key(row.get("site_code", ""))
     site = _area_key(row.get("site", ""))
     site_prefix = _area_key(str(row.get("site", "")).split(" - ", 1)[0])
-    mapped = [site_mapping[k] for k in (site_code, site, site_prefix) if k in site_mapping and site_mapping[k]]
+    keys = {key for key in (site_code, site, site_prefix) if key}
+    # A known ambiguous Site must not fall back to a manually entered Area.
+    if any(key in site_mapping and not site_mapping[key] for key in keys):
+        return ""
+    mapped = [site_mapping[key] for key in keys if key in site_mapping]
     # A contradictory Site mapping and explicit Area must not be disclosed.
     if mapped and (len(set(mapped)) != 1 or (explicit and explicit != mapped[0])):
         return ""
     return explicit or (mapped[0] if mapped else "")
 
 
-def apply_request_scope(df: pd.DataFrame, role: str, username: str = "", area: str = "") -> pd.DataFrame:
+def apply_request_scope(df: pd.DataFrame, role: str, username: str = "", area: str = "", *, fresh: bool = False) -> pd.DataFrame:
     """Backend row filter for dashboard, documents, workqueue and item details."""
     if df.empty:
         return df
@@ -809,7 +814,7 @@ def apply_request_scope(df: pd.DataFrame, role: str, username: str = "", area: s
         target = _area_key(area)
         if not target:
             return scoped.iloc[0:0].copy()
-        mapping = _site_area_lookup()
+        mapping = _site_area_lookup(fresh=fresh)
         allowed = scoped.apply(lambda r: _request_area_key(r.to_dict(), mapping) == target, axis=1)
         return scoped[allowed].copy()
     return scoped
@@ -820,7 +825,7 @@ def _assert_area_access(user: dict[str, Any], item: dict[str, Any]) -> None:
     if role not in {ROLE_L1, ROLE_L4}:
         return
     account = _trusted_area_user(user, fresh=True)
-    item_area = _request_area_key(item, _site_area_lookup())
+    item_area = _request_area_key(item, _site_area_lookup(fresh=True))
     if not item_area or item_area != _area_key(account.get("area", "")):
         raise PermissionError("Akses ditolak: item berada di luar area akun Anda.")
 
@@ -2071,12 +2076,13 @@ class RequestService:
         return self.get_request_headers_df(items=items).reset_index(drop=True)
 
     def get_scoped_items(self, user: dict[str, Any], fresh: bool = False) -> pd.DataFrame:
-        user = _trusted_area_user(user)
+        user = _trusted_area_user(user, fresh=fresh)
         return apply_request_scope(
             self.get_items_df(fresh=fresh),
             role=str(user.get("role", "")),
             username=str(user.get("username", "")),
             area=str(user.get("area", "")),
+            fresh=fresh,
         ).reset_index(drop=True)
 
     def get_item(self, request_id: str, item_no: Any, fresh: bool = False) -> dict[str, Any] | None:
@@ -2105,11 +2111,21 @@ class RequestService:
         return RequestDetail(header=header, items=match.reset_index(drop=True))
 
     def get_scoped_request(self, request_id: str, user: dict[str, Any], fresh: bool = False) -> RequestDetail | None:
-        items = self.get_scoped_items(user, fresh=fresh)
-        scoped = items[items["request_id"].astype(str) == str(request_id)].copy()
+        account = _trusted_area_user(user, fresh=fresh)
+        items = self.get_items_df(fresh=fresh)
+        if items.empty or "request_id" not in items.columns:
+            return None
+        request_items = items[items["request_id"].astype(str) == str(request_id)].copy()
+        scoped = apply_request_scope(
+            request_items, account.get("role", ""), account.get("username", ""),
+            account.get("area", ""), fresh=fresh,
+        )
         if scoped.empty:
             return None
         header = self.get_request_headers_df(items=scoped).iloc[0].to_dict()
+        # A subset must never be published as a full-request document or expose
+        # legacy history that cannot be attributed to an authorized item.
+        header["_full_request_access"] = len(scoped) == len(request_items)
         return RequestDetail(header=header, items=scoped.reset_index(drop=True))
 
     def _fallback_next_id(self, year: int) -> str:
@@ -3227,6 +3243,113 @@ def resolve_material_prefix(group: Any, classification: str, master: tuple) -> t
         raise ValueError(f"Prefix {prefix} belum memiliki nomor awal terverifikasi. PIC perlu menambahkan baris PREFIX dan last_number yang sesuai master SAP.")
     return sub, prefix
 
+def resolve_saved_material_mapping(item: Any, master: tuple, supplied_classification: str = "") -> tuple[str, str, str]:
+    """Resolve the classification already saved by L3; never accept an L4 override."""
+    classification = canonical_material_classification(item.get("inventory_classification", ""), master[1])
+    if not classification:
+        raise ValueError(
+            "Inventory Classification belum lengkap atau tidak valid. PIC Persediaan (L3) "
+            "perlu melengkapinya melalui panel 'Lengkapi klasifikasi item menunggu L4'."
+        )
+    supplied = _description_part(supplied_classification)
+    if supplied and canonical_material_classification(supplied, master[1]) != classification:
+        raise PermissionError(
+            "Inventory Classification ditetapkan oleh PIC Persediaan (L3). "
+            "Level 4 menggunakan klasifikasi tersimpan; muat ulang data sebelum melanjutkan."
+        )
+    sub, prefix = resolve_material_prefix(item.get("material_group"), classification, master)
+    stored_prefix = _description_part(item.get("material_code_prefix", "")).upper()
+    if stored_prefix and stored_prefix != prefix:
+        raise ValueError(
+            "Prefix tersimpan berbeda dari mapping master terkini. PIC Persediaan (L3) perlu "
+            "memverifikasi kembali melalui panel 'Lengkapi klasifikasi item menunggu L4'."
+        )
+    return classification, sub, prefix
+
+
+def complete_pending_inventory_classification(
+    request_id: str, item_no: Any, user: dict, classification: str, *,
+    expected_classification: str, expected_prefix: str,
+) -> str:
+    """L3 completes legacy pending-L4 metadata and its audit record in one batch."""
+    with _MATERIAL_CODE_LOCK:
+        account = get_user(str(user.get("username", "")), fresh=True)
+        if not account or normalize_role(account.get("role", "")) != ROLE_L3:
+            raise PermissionError("Pengisian Inventory Classification hanya untuk PIC Persediaan (L3).")
+        ensure_sheet_columns(SHEET_REQUESTS, REQUEST_HEADERS)
+        ensure_sheet_columns(SHEET_AUDIT, AUDIT_HEADERS)
+        values, sequences, categories, audit = _batch_sheet_values(
+            [SHEET_REQUESTS, SHEET_CODE_MASTER, SHEET_CATEGORY, SHEET_AUDIT], {SHEET_AUDIT}
+        )
+        if not values or not audit:
+            raise SheetsServiceError("Header Data Permohonan atau Audit Log belum siap.")
+        lookup = _header_lookup(values[0])
+
+        def cell(row, name):
+            index = lookup[normalize_header(name)] - 1
+            return row[index] if index < len(row) else ""
+
+        matches = [(number, row) for number, row in enumerate(values[1:], 2)
+                   if str(cell(row, "request_id")).strip() == str(request_id).strip()
+                   and str(cell(row, "item_no")).strip() == str(item_no).strip()]
+        if len(matches) != 1:
+            raise SheetsServiceError("Nomor permohonan dan item harus unik sebelum klasifikasi disimpan.")
+        row_no, row = matches[0]
+        if canonical_status(cell(row, "status")) != STATUS_PENDING_L4:
+            raise ValueError("Item tidak lagi menunggu L4. Muat ulang data sebelum melanjutkan.")
+        current = {normalize_header(h): row[i] if i < len(row) else "" for i, h in enumerate(values[0])}
+        _assert_area_access(account, current)
+        master = code_master_with_live_category(sequences, categories)
+        chosen = canonical_material_classification(classification, master[1])
+        sub, prefix = resolve_material_prefix(cell(row, "material_group"), chosen, master)
+        try:
+            stored, stored_sub, stored_prefix = resolve_saved_material_mapping(current, master)
+        except ValueError:
+            stored = ""
+        if stored:
+            if stored == chosen:
+                return stored
+            raise ValueError("Klasifikasi item sudah lengkap. Muat ulang data; nilai tersimpan tidak diubah.")
+        before_class = _description_part(cell(row, "inventory_classification"))
+        before_prefix = _description_part(cell(row, "material_code_prefix"))
+        if (before_class != _description_part(expected_classification)
+                or before_prefix != _description_part(expected_prefix)):
+            raise ValueError("Klasifikasi item telah berubah. Muat ulang dan periksa kembali sebelum menyimpan.")
+        updates = {
+            "inventory_classification": chosen,
+            "material_sub_category": sub,
+            "material_code_prefix": prefix,
+        }
+        source = get_worksheet(SHEET_REQUESTS)
+        audit_ws = get_worksheet(SHEET_AUDIT)
+        requests = [_cell_update(source.id, row_no, lookup[normalize_header(k)], v) for k, v in updates.items()]
+        entry = {
+            "timestamp": iso_now(), "username": account.get("username", ""), "role": ROLE_L3,
+            "activity": "INVENTORY_CLASSIFICATION_COMPLETED", "request_id": request_id,
+            "description": (f"Item {item_no}: klasifikasi {before_class or '-'} -> {chosen}; "
+                            f"prefix {before_prefix or '-'} -> {prefix}. Status tetap PENDING_L4; kode belum diterbitkan."),
+        }
+        normalized = {normalize_header(k): v for k, v in entry.items()}
+        requests.append({"appendCells": {
+            "sheetId": audit_ws.id,
+            "rows": [{"values": [{"userEnteredValue": {
+                "stringValue": str(normalized.get(normalize_header(h), ""))
+            }} for h in audit[0]]}], "fields": "userEnteredValue",
+        }})
+        try:
+            # Do not retry a write that also appends an audit record.
+            get_spreadsheet().batch_update({"requests": requests})
+        except Exception as exc:
+            raise SheetsServiceError(
+                "Penyimpanan klasifikasi belum terkonfirmasi. Muat ulang dan periksa nilai tersimpan sebelum mencoba lagi."
+            ) from exc
+        finally:
+            clear_data_cache(SHEET_REQUESTS)
+            clear_data_cache(SHEET_AUDIT)
+            _cached_material_code_master.clear()
+        return chosen
+
+
 def material_next_number(prefix: str, master: tuple, existing_codes: Iterable[Any]) -> int:
     last = max(master[2][prefix][0], CODE_SEQUENCE_SEED.get(prefix, 0))
     for value in existing_codes:
@@ -3323,8 +3446,16 @@ def commit_material_final(request_id: str, item_no: Any, user: dict, classificat
         raise ValueError("Item sudah berubah status. Refresh sebelum melanjutkan.")
     if historical and material_code_value(cell(row, "Kode Material SAP")):
         raise ValueError("Item sudah memiliki kode material. Kode lama tidak boleh ditimpa.")
-    classification = canonical_material_classification(classification, master[1])
-    sub, prefix = resolve_material_prefix(cell(row, "material_group"), classification, master)
+    if historical:
+        classification = canonical_material_classification(classification, master[1])
+        sub, prefix = resolve_material_prefix(cell(row, "material_group"), classification, master)
+    else:
+        fresh_item = {normalize_header(h): row[i] if i < len(row) else "" for i, h in enumerate(values[0])}
+        account = _trusted_area_user(user, fresh=True)
+        if normalize_role(account.get("role", "")) != ROLE_L4:
+            raise PermissionError("Persetujuan final hanya untuk Manager Area (L4) sesuai area permohonan.")
+        _assert_area_access(account, fresh_item)
+        classification, sub, prefix = resolve_saved_material_mapping(fresh_item, master, classification)
     # A historic item can be linked to an already-issued SAP code only after
     # explicit PIC verification. Never allocate a replacement for a known code.
     verified_existing_code = material_code_value(verified_existing_code).upper()
@@ -3873,7 +4004,8 @@ class ApprovalService:
         item_no: Any | None,
         user: dict[str, Any],
     ) -> tuple[dict[str, Any], str, str, Any]:
-        role = normalize_role(str(user.get("role", "")))
+        account = _trusted_area_user(user, fresh=True)
+        role = normalize_role(str(account.get("role", "")))
         expected = ROLE_EXPECTED_STATUS.get(role)
         if not expected:
             raise PermissionError("Akun ini tidak memiliki hak approval.")
@@ -3881,7 +4013,7 @@ class ApprovalService:
         item = self.requests.get_item(request_id, resolved_item_no, fresh=True)
         if not item:
             raise SheetsServiceError("Item material tidak ditemukan.")
-        _assert_area_access(user, item)
+        _assert_area_access(account, item)
         current = canonical_status(item.get("status", ""))
         if current != expected:
             raise ValueError(
@@ -3900,11 +4032,22 @@ class ApprovalService:
         inventory_classification: str = "",
     ) -> str:
         item, role, current_status, resolved_item_no = self._authorize_item_action(request_id, item_no, user)
-        classification = str(inventory_classification or item.get("inventory_classification", "") or "").strip()
-        sub, prefix = "", ""
-        if role in {ROLE_L3, ROLE_L4}:
+        classification, sub, prefix = "", "", ""
+        if role == ROLE_L3:
+            account = get_user(str(user.get("username", "")), fresh=True)
+            if not account or normalize_role(account.get("role", "")) != ROLE_L3:
+                raise PermissionError("Pengisian Inventory Classification hanya untuk PIC Persediaan (L3).")
             ensure_sheet_columns(SHEET_REQUESTS, REQUEST_HEADERS)
-            sub, prefix = resolve_material_prefix(item.get("material_group"), classification, read_material_code_master(fresh=True))
+            master = read_material_code_master(fresh=True)
+            classification = canonical_material_classification(
+                inventory_classification or item.get("inventory_classification", ""), master[1]
+            )
+            sub, prefix = resolve_material_prefix(item.get("material_group"), classification, master)
+        elif role == ROLE_L4:
+            ensure_sheet_columns(SHEET_REQUESTS, REQUEST_HEADERS)
+            classification, sub, prefix = resolve_saved_material_mapping(
+                item, read_material_code_master(fresh=True), inventory_classification
+            )
         next_status = NEXT_STATUS[current_status]
         timestamp = iso_now()
         current_description = latest_material_description(item)
@@ -3992,7 +4135,8 @@ class ApprovalService:
             request_id,
             f"Item #{resolved_item_no} disetujui {ROLE_TITLES[role]} ({ROLE_LEVEL[role]}). "
             f"Status {current_status} -> {next_status}. Deskripsi terkini: {updated_description}. "
-            f"Rekomendasi baru: {recommendation or '-'}. Kode otomatis: {generated_code or '-'}.",
+            f"Rekomendasi baru: {recommendation or '-'}. Kode otomatis: {generated_code or '-'}. "
+            f"Inventory Classification: {classification or '-'}; Prefix: {prefix or '-'}.",
         )
         return next_status
 
@@ -4064,6 +4208,32 @@ class ApprovalService:
 
 
 # ============================== services/document_verification.py ==============================
+def scoped_approval_history(detail, history: pd.DataFrame, item_no: Any | None = None) -> pd.DataFrame:
+    """Keep only history attributable to the already-authorized request items."""
+    if history is None:
+        return pd.DataFrame()
+    if history.empty or detail is None or detail.items.empty:
+        return history.iloc[0:0].copy()
+    result = history.copy()
+    request_id = str(detail.header.get("request_id", "")).strip()
+    if "request_id" in result.columns:
+        result = result[result["request_id"].astype(str).str.strip() == request_id].copy()
+    allowed = set(detail.items.get("item_no", pd.Series(dtype=str)).astype(str).str.strip()) - {""}
+    if item_no is not None:
+        selected = str(item_no).strip()
+        if selected not in allowed:
+            return result.iloc[0:0].copy()
+        allowed = {selected}
+    full_access = bool(detail.header.get("_full_request_access", False))
+    if "item_no" not in result.columns:
+        return result.reset_index(drop=True) if full_access else result.iloc[0:0].copy()
+    event_items = result["item_no"].fillna("").astype(str).str.strip()
+    keep = event_items.isin(allowed)
+    if full_access:
+        keep |= event_items.eq("")
+    return result[keep].reset_index(drop=True)
+
+
 # Item decisions can be published independently of the other items in a request.
 # The verifier uses a separate key for every item so QR tokens never overwrite
 # the existing request-level verification record.
@@ -4087,7 +4257,7 @@ def split_document_scope_key(document_key: Any) -> tuple[str, str | None]:
     return request_id.strip(), item_no.strip() or None
 
 
-def available_document_entries(items: pd.DataFrame) -> list[dict[str, str]]:
+def available_document_entries(items: pd.DataFrame, *, full_request_ids: set[str] | None = None) -> list[dict[str, str]]:
     """List finalized item decisions, plus consolidated documents for fully final requests.
 
     Always determine eligibility from *item* statuses, not the aggregate request
@@ -4107,9 +4277,10 @@ def available_document_entries(items: pd.DataFrame) -> list[dict[str, str]]:
         if decided.empty:
             continue
         all_closed = len(decided) == len(group)
+        full_access = full_request_ids is None or rid in full_request_ids
         latest_action = str(group.get("last_action_at", pd.Series(dtype=str)).fillna("").max() or "")
         # One-item requests get a single request-level PDF for backward compatibility.
-        if all_closed:
+        if all_closed and full_access:
             result.append({
                 "key": document_scope_key(rid), "request_id": rid,
                 "item_no": "", "scope": "request",
@@ -4120,7 +4291,7 @@ def available_document_entries(items: pd.DataFrame) -> list[dict[str, str]]:
             })
         # For multi-item requests, each closed line has its own immediately
         # accessible final decision, including when other lines are pending.
-        if len(group) > 1 or not all_closed:
+        if len(group) > 1 or not all_closed or not full_access:
             for _, row in decided.iterrows():
                 item_no = str(row.get("item_no", "")).strip()
                 if not item_no:
@@ -4451,9 +4622,17 @@ def _render_public_verification_page(request_id: str, version: str, token: str) 
                 final_items = detail.items[item_statuses.isin([STATUS_APPROVED_FINAL, STATUS_REJECTED])].copy() if not detail.items.empty else pd.DataFrame()
                 if verified_item_no is not None:
                     final_items = final_items[final_items["item_no"].astype(str).str.strip() == verified_item_no].copy()
-                    if final_items.empty:
+                    if len(final_items) != 1:
                         valid = False
                         message = "Item ini tidak lagi memiliki keputusan final yang dapat diverifikasi."
+                        raise ValueError(message)
+                    # An item-scoped QR must not inherit the first item's
+                    # requester/site/area from a different part of the request.
+                    h = final_items.iloc[0].to_dict()
+                    h["_full_request_access"] = len(final_items) == len(detail.items)
+                    history = scoped_approval_history(
+                        RequestDetail(header=h, items=final_items), history, verified_item_no,
+                    )
                 submitted_time = safe_text(h.get("submitted_at"))
                 if submitted_time == "-":
                     submitted_time = safe_text(h.get("created_at"))
@@ -5748,8 +5927,9 @@ def render_approval_item_table(df: pd.DataFrame, key_prefix: str, role: str) -> 
             with c_state:
                 st.markdown(status_badge_html(str(row.get('status', ''))), unsafe_allow_html=True)
                 if role in (ROLE_L1, ROLE_L3, ROLE_L4):
-                    cls = 'ux-check-bad' if errors else 'ux-check-good'
-                    caption = ('Perlu koreksi' if errors else
+                    missing_class = role == ROLE_L4 and not _description_part(row.get("inventory_classification", ""))
+                    cls = 'ux-check-bad' if errors or missing_class else 'ux-check-good'
+                    caption = ('Perlu koreksi' if errors else 'Klasifikasi L3 belum lengkap' if missing_class else
                                'Siap disahkan' if role == ROLE_L4 else 'Format sesuai')
                     st.markdown(
                         f'<div class="{cls}">{caption} · {len(description)}/{DESCRIPTION_MAX_LENGTH}</div>',
@@ -5791,7 +5971,9 @@ def render_approval_review_information(role: str, item_row: dict[str, Any], hist
                  ("Material Type", item_row.get("material_type")),
                  ("Merk / Brand", item_row.get("brand")),
                  ("Part Number", item_row.get("part_number"))]
-    # L4 keeps the same concise primary details as PIC Area (L1).
+    if role == ROLE_L4:
+        rows += [("Inventory Classification (L3)",
+                  _description_part(item_row.get("inventory_classification", "")) or "Belum diisi PIC Persediaan")]
     _kv(rows)
     if role == ROLE_L4:
         with st.expander("Atribut pelengkap untuk persetujuan final", expanded=False):
@@ -5800,6 +5982,8 @@ def render_approval_review_information(role: str, item_row: dict[str, Any], hist
                 ("Valuation Class", item_row.get("valuation_class")),
                 ("Material Type", item_row.get("material_type")),
                 ("Material Group", item_row.get("material_group")),
+                ("Sub Category (L3)", item_row.get("material_sub_category")),
+                ("Prefix Kode (L3)", item_row.get("material_code_prefix")),
             ])
 
     if history is not None and not history.empty:
@@ -6507,7 +6691,7 @@ def render_dashboard_page(user: dict, request_service: RequestService, approval_
         if detail:
             with st.container(border=True):
                 section_heading(f'Detail permohonan {selected}')
-                render_request_detail(detail, approval_service.get_history(selected))
+                render_request_detail(detail, scoped_approval_history(detail, approval_service.get_history(selected)))
             if st.button('Tutup detail', key='dashboard_close_detail'):
                 st.session_state.pop('dashboard_selected_request', None)
                 st.rerun()
@@ -7167,7 +7351,7 @@ def render_request_form_page(user: dict, request_service: RequestService, approv
             st.markdown('<div class="bima-vgap-16"></div>', unsafe_allow_html=True)
             with st.container(border=True):
                 section_heading("Detail Permohonan")
-                render_request_detail(detail, approval_service.get_history(selected))
+                render_request_detail(detail, scoped_approval_history(detail, approval_service.get_history(selected)))
 
 def _panel_head(number: int, title: str, subtitle: str) -> None:
     st.markdown(
@@ -7270,7 +7454,88 @@ def _reset_request_widgets() -> None:
 
 
 # ============================== pages_app/approval.py ==============================
+def render_pending_inventory_classification(user: dict, request_service: RequestService) -> None:
+    """Let L3 complete older pending-L4 records without replaying an approval."""
+    if normalize_role(str(user.get("role", ""))) != ROLE_L3:
+        return
+    try:
+        items = request_service.get_scoped_items(user)
+        if items.empty or "status" not in items.columns:
+            return
+        pending = items[items["status"].map(canonical_status) == STATUS_PENDING_L4]
+        if pending.empty:
+            return
+        master = read_material_code_master()
+        candidates = []
+        for _, row in pending.iterrows():
+            try:
+                resolve_saved_material_mapping(row, master)
+            except ValueError as exc:
+                candidates.append((row.to_dict(), str(exc)))
+        if not candidates:
+            return
+    except Exception as exc:
+        st.warning(f"Pemeriksaan klasifikasi item menunggu L4 belum tersedia: {exc}")
+        return
+    with st.expander(f"Lengkapi klasifikasi item menunggu L4 ({len(candidates)})", expanded=False):
+        st.caption("PIC Persediaan melengkapi klasifikasi sebelum persetujuan akhir. Item tetap berada pada antrean L4.")
+        selected = st.selectbox(
+            "Item yang perlu dilengkapi", list(range(len(candidates))),
+            format_func=lambda index: (
+                f"{candidates[index][0].get('request_id')} · Item {candidates[index][0].get('item_no')} · "
+                f"{latest_material_description(candidates[index][0])}"
+            ), key="pending_class_item",
+        )
+        item, issue = candidates[selected]
+        _kv([
+            ("Site", item.get("site")), ("Material Group", item.get("material_group")),
+            ("Deskripsi", latest_material_description(item)),
+            ("Klasifikasi tersimpan", _description_part(item.get("inventory_classification", "")) or "Belum diisi"),
+        ])
+        st.warning(issue)
+        options = list(master[1])
+        stored = canonical_material_classification(item.get("inventory_classification", ""), master[1])
+        identity = [str(item.get(k, "")) for k in ("request_id", "item_no", "inventory_classification", "material_code_prefix", "material_group")]
+        token = hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()[:16]
+        choice_key = f"pending_class_choice_{token}"
+        if st.session_state.get(choice_key) not in [None, *options]:
+            st.session_state.pop(choice_key, None)
+        choice = st.selectbox(
+            "Inventory Classification *", options,
+            index=options.index(stored) if stored in options else None,
+            placeholder="Pilih klasifikasi sesuai material", key=choice_key,
+        ) or ""
+        ready = False
+        if choice:
+            try:
+                sub, prefix = resolve_material_prefix(item.get("material_group"), choice, master)
+                st.caption(f"Sub Category: {sub} | Prefix: {prefix}")
+                ready = True
+            except ValueError as exc:
+                st.warning(str(exc))
+        st.caption("Penyimpanan ini mencatat klasifikasi saja. Kode material terbit setelah persetujuan L4.")
+        if st.button("Simpan klasifikasi untuk review L4", key=f"pending_class_save_{token}", disabled=not ready):
+            try:
+                saved = complete_pending_inventory_classification(
+                    str(item["request_id"]), item["item_no"], user, choice,
+                    expected_classification=_description_part(item.get("inventory_classification", "")),
+                    expected_prefix=_description_part(item.get("material_code_prefix", "")),
+                )
+                st.session_state["approval_flash"] = (
+                    f"Klasifikasi {item['request_id']} Item #{item['item_no']} disimpan: {saved}. "
+                    "Item tetap menunggu persetujuan Manager Area (L4)."
+                )
+                st.rerun()
+            except (SheetsServiceError, ValueError, PermissionError) as exc:
+                st.error(str(exc))
+
+
 def render_approval_page(user: dict, request_service: RequestService, approval_service: ApprovalService) -> None:
+    try:
+        user = _trusted_area_user(user)
+    except PermissionError as exc:
+        st.error(str(exc))
+        return
     role = normalize_role(str(user.get("role", "")))
     if role not in APPROVER_ROLES:
         st.error("Akun ini tidak memiliki akses ke Approval Workqueue.")
@@ -7293,22 +7558,30 @@ def render_approval_page(user: dict, request_service: RequestService, approval_s
         ),
         ROLE_L3: (
             "Modul Approval PIC Persediaan (L3)",
-            "Verifikasi material dan koreksi ulang rekomendasi sebelumnya jika masih belum tepat.",
+            "Verifikasi material, tetapkan Inventory Classification, dan periksa prefix kode sebelum meneruskan ke Manager Area.",
         ),
         ROLE_L4: (
             "Modul Approval Manager Area (L4)",
             "Review akhir material dengan tampilan PIC Area, validasi standar 40 karakter, "
-            "dan koreksi atau pengesahan deskripsi final untuk template SAP.",
+            "dan koreksi atau pengesahan deskripsi final menggunakan klasifikasi dari PIC Persediaan (L3).",
         ),
     }
     role_title, role_desc = role_meta[role]
 
     head_left, head_right = st.columns([6.2, 1.15], gap="small", vertical_alignment="bottom")
     with head_left:
-        page_heading("Antrean Approval", f"Item material yang menunggu keputusan {ROLE_TITLES[role]} ({level}).")
+        area_label = str(user.get("area", "")).strip() if role in {ROLE_L1, ROLE_L4} else ""
+        scope_label = f" untuk {area_label}" if area_label else ""
+        page_heading("Antrean Approval", f"Item material yang menunggu keputusan {ROLE_TITLES[role]} ({level}){scope_label}.")
+        if role == ROLE_L4:
+            st.caption(f"Area tugas: {area_label}. Persetujuan dan penolakan hanya berlaku untuk permohonan dalam area ini.")
     with head_right:
         if st.button("Refresh Data", key="approval_refresh_data", use_container_width=True):
             clear_data_cache()
+            _cached_material_code_master.clear()
+            for state_key in list(st.session_state):
+                if state_key.startswith(("code_class_", "pending_class_")):
+                    st.session_state.pop(state_key, None)
             st.session_state.pop("approval_selected_request", None)
             st.session_state.pop("approval_selected_item_no", None)
             st.rerun()
@@ -7321,6 +7594,7 @@ def render_approval_page(user: dict, request_service: RequestService, approval_s
         unsafe_allow_html=True,
     )
 
+    render_pending_inventory_classification(user, request_service)
     render_historical_code_recovery(user, request_service)
     queue = approval_service.get_workqueue(user)
     st.markdown('<div class="bima-vgap-12"></div>', unsafe_allow_html=True)
@@ -7334,8 +7608,14 @@ def render_approval_page(user: dict, request_service: RequestService, approval_s
         with f1:
             search = st.text_input("Search", key="approval_search", placeholder="REQ ID, pemohon, nama material, atau part number")
         with f2:
-            areas = ["Semua"] + sorted(v for v in queue.get("area", pd.Series(dtype=str)).astype(str).unique() if v) if not queue.empty else ["Semua"]
-            area = st.selectbox("Area", areas, key="approval_area")
+            if role in {ROLE_L1, ROLE_L4}:
+                st.text_input("Area tugas", value=str(user.get("area", "")).strip(), disabled=True)
+                # The service already scopes by trusted account area, including
+                # legacy rows whose area is resolved from Master Area Site.
+                area = "Semua"
+            else:
+                areas = ["Semua"] + sorted(v for v in queue.get("area", pd.Series(dtype=str)).astype(str).unique() if v) if not queue.empty else ["Semua"]
+                area = st.selectbox("Area", areas, key="approval_area")
         with f3:
             groups = ["Semua"] + sorted(v for v in queue.get("material_group", pd.Series(dtype=str)).astype(str).unique() if v) if not queue.empty else ["Semua"]
             group = st.selectbox("Material Group", groups, key="approval_group")
@@ -7377,14 +7657,25 @@ def render_approval_page(user: dict, request_service: RequestService, approval_s
         st.session_state.pop("approval_selected_request", None)
         st.session_state.pop("approval_selected_item_no", None)
         return
-    item_row = request_service.get_item(selected_request, selected_item_no)
-    if not item_row:
-        st.warning("Item material yang dipilih tidak ditemukan.")
+    try:
+        detail = request_service.get_scoped_request(selected_request, user, fresh=True)
+    except PermissionError as exc:
+        st.warning(str(exc))
         st.session_state.pop("approval_selected_request", None)
         st.session_state.pop("approval_selected_item_no", None)
         return
+    selected_items = (detail.items[detail.items["item_no"].astype(str) == str(selected_item_no)]
+                      if detail is not None else pd.DataFrame())
+    if len(selected_items) != 1:
+        st.warning("Item material tidak lagi tersedia dalam area atau cakupan akun Anda. Perbarui antrean.")
+        st.session_state.pop("approval_selected_request", None)
+        st.session_state.pop("approval_selected_item_no", None)
+        return
+    item_row = selected_items.iloc[0].to_dict()
 
-    history = approval_service.get_history(selected_request, selected_item_no)
+    history = scoped_approval_history(
+        detail, approval_service.get_history(selected_request, selected_item_no), selected_item_no,
+    )
     current_status = canonical_status(item_row.get("status", ""))
 
     st.markdown('<div class="bima-vgap-16"></div>', unsafe_allow_html=True)
@@ -7437,18 +7728,35 @@ def render_approval_page(user: dict, request_service: RequestService, approval_s
                 st.success(f"Deskripsi saat ini sesuai format dan batas {DESCRIPTION_MAX_LENGTH} karakter.")
             classification = ""
             code_mapping_error = False
-            if role in {ROLE_L3, ROLE_L4}:
+            if role == ROLE_L3:
                 try:
                     master = read_material_code_master()
                     options = list(master[1])
                     stored = canonical_material_classification(item_row.get("inventory_classification", ""), master[1])
+                    class_key = f"code_class_{role}_{selected_request}_{selected_item_no}"
+                    if st.session_state.get(class_key) not in [None, *options]:
+                        st.session_state.pop(class_key, None)
                     classification = st.selectbox("Inventory Classification *", options,
                         index=options.index(stored) if stored in options else None,
-                        placeholder="Pilih klasifikasi sesuai material",
-                        key=f"code_class_{role}_{selected_request}_{selected_item_no}") or ""
-                    sub, prefix = resolve_material_prefix(item_row.get("material_group"), classification, master)
-                    st.caption(f"Sub Category: {sub} | Prefix: {prefix}")
-                    st.info("Kode material lengkap diterbitkan otomatis saat L4 menyetujui item. Nomor urut belum dicadangkan.")
+                        placeholder="Pilih klasifikasi sesuai material", key=class_key) or ""
+                    if not classification:
+                        code_mapping_error = True
+                        st.caption("Pilih Inventory Classification sebelum menyetujui item.")
+                    else:
+                        sub, prefix = resolve_material_prefix(item_row.get("material_group"), classification, master)
+                        st.caption(f"Sub Category: {sub} | Prefix: {prefix}")
+                        st.info("Klasifikasi disimpan saat L3 menyetujui item. Kode material lengkap diterbitkan setelah persetujuan L4; nomor urut belum dicadangkan.")
+                except (ValueError, SheetsServiceError) as exc:
+                    code_mapping_error = True
+                    st.warning(str(exc))
+                except Exception as exc:
+                    code_mapping_error = True
+                    st.error(f"Master kode material belum dapat dibaca: {exc}")
+            elif role == ROLE_L4:
+                try:
+                    saved_class, sub, prefix = resolve_saved_material_mapping(item_row, read_material_code_master())
+                    st.caption(f"Klasifikasi dari PIC Persediaan (L3): {saved_class} | Prefix: {prefix}")
+                    st.info("Kode material menggunakan klasifikasi tersimpan dari L3 dan terbit setelah persetujuan final.")
                 except (ValueError, SheetsServiceError) as exc:
                     code_mapping_error = True
                     st.warning(str(exc))
@@ -7531,7 +7839,7 @@ def render_approval_page(user: dict, request_service: RequestService, approval_s
                         note,
                         item_no=selected_item_no,
                         recommended_material_name=recommendation,
-                        inventory_classification=classification,
+                        inventory_classification=classification if role == ROLE_L3 else "",
                     )
                     code_message = ""
                     if next_status == STATUS_APPROVED_FINAL:
@@ -7770,7 +8078,7 @@ def render_request_history_page(user, request_service, approval_service):
                 st.caption("Rincian berikut memuat seluruh item dalam permohonan ini.")
                 if selected["Kode Material SAP"] == "Belum terbit":
                     st.warning("Persetujuan sudah final. Penerbitan kode perlu ditindaklanjuti PIC Persediaan.")
-                render_request_detail(detail, approval_service.get_history(request_id))
+                render_request_detail(detail, scoped_approval_history(detail, approval_service.get_history(request_id)))
 
 # ============================== pages_app/documents.py ==============================
 def _render_pdf_preview(pdf_data: bytes, filename: str) -> None:
@@ -7853,7 +8161,12 @@ def render_documents_page(user: dict, request_service: RequestService, approval_
             "Periksa kecocokan Area pada akun dan data permohonan."
         )
         return
-    document_entries = available_document_entries(items)
+    all_items = request_service.get_items_df()
+    full_counts = all_items.groupby("request_id").size() if not all_items.empty else pd.Series(dtype=int)
+    visible_counts = items.groupby("request_id").size()
+    full_request_ids = {str(rid).strip() for rid, count in visible_counts.items()
+                        if count == full_counts.get(rid, 0)}
+    document_entries = available_document_entries(items, full_request_ids=full_request_ids)
     if not document_entries:
         st.info(
             "Belum ada item dengan keputusan akhir. Dokumen per item tersedia setelah "
@@ -7895,14 +8208,10 @@ def render_documents_page(user: dict, request_service: RequestService, approval_
     selected_entry = entry_by_key[selected_doc_key]
     request_id = selected_entry["request_id"]
     item_no = selected_entry["item_no"] or None
-    detail = request_service.get_request(request_id)
-    scoped_items = request_service.get_scoped_items(user)
-    allowed = scoped_items[scoped_items["request_id"].astype(str) == str(request_id)]
-    if not detail or detail.items.empty or allowed.empty:
+    detail = request_service.get_scoped_request(request_id, user, fresh=True)
+    if not detail or detail.items.empty:
         st.error("Request atau rincian item tidak tersedia untuk akun ini.")
         return
-    # Avoid leaking another area's items if a legacy request spans several areas.
-    detail.items = allowed.reset_index(drop=True)
     current_status = detail.items["status"].map(canonical_status)
     closed = {STATUS_APPROVED_FINAL, STATUS_REJECTED}
     if item_no is not None:
@@ -7910,16 +8219,19 @@ def render_documents_page(user: dict, request_service: RequestService, approval_
         if pdf_items.empty or len(pdf_items) != 1 or canonical_status(pdf_items.iloc[0]["status"]) not in closed:
             st.warning("Keputusan item telah berubah dan belum dapat dibuatkan dokumen. Perbarui daftar.")
             return
-        history = approval_service.get_history(request_id, item_no=item_no)
+        history = scoped_approval_history(detail, approval_service.get_history(request_id, item_no=item_no), item_no)
     else:
+        if not detail.header.get("_full_request_access", False):
+            st.warning("Dokumen gabungan tidak tersedia karena sebagian item berada di luar cakupan akun. Pilih dokumen per item.")
+            return
         if not current_status.isin(closed).all():
             st.warning("Dokumen gabungan belum tersedia karena masih ada item yang sedang diproses.")
             return
         pdf_items = detail.items.copy()
-        history = approval_service.get_history(request_id)
+        history = scoped_approval_history(detail, approval_service.get_history(request_id))
 
     pdf_items = pdf_items.reset_index(drop=True)
-    pdf_header = dict(detail.header)
+    pdf_header = request_service.get_request_headers_df(items=pdf_items).iloc[0].to_dict()
     pdf_header["status"] = aggregate_item_status(pdf_items)
     pdf_header["document_item_no"] = item_no or ""
     pdf_header["material_name"] = pdf_items.iloc[0].get("material_name", "")
