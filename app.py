@@ -5499,51 +5499,138 @@ def render_inline_material_results(row: Any) -> None:
                     unsafe_allow_html=True)
 
 
-def render_request_table(
-    df: pd.DataFrame,
-    key_prefix: str,
-    *,
-    max_rows: int | None = None,
-    show_area: bool = False,
-) -> str | None:
+def render_request_table(df, key_prefix, *, max_rows=None, show_area=False):
+    selection_key = {
+        "request_form_table": "request_form_selected",
+        "history_table": "history_selected_request",
+    }.get(key_prefix)
+    if selection_key:
+        st.session_state.pop(selection_key, None)
     if df is None or df.empty:
-        st.info('Belum ada permintaan yang sesuai dengan filter.')
+        st.info("Belum ada permohonan yang sesuai dengan filter.")
         return None
-    rows = df.head(max_rows) if max_rows else _ui_paged_rows(df, key_prefix, TABLE_PAGE_SIZE)
-    selected = None
-    for idx, row in rows.iterrows():
-        rid = str(row.get('request_id') or row.get('req_id') or '')
-        description = (row.get('material_description_display') or row.get('material_description_current')
-                       or row.get('material_name_display') or row.get('material_name') or row.get('nama_barang'))
-        group = safe_text(row.get('material_group_display') or row.get('material_group'))
-        rejected_raw = pd.to_numeric(row.get('rejected_item_count', 0), errors='coerce')
-        rejected = int(rejected_raw) if pd.notna(rejected_raw) else 0
-        with st.container(border=True):
-            st.markdown('<span class="ux-list-card-marker"></span>', unsafe_allow_html=True)
-            info, material, state, action = st.columns([1.95, 3.35, 1.5, 1.0], gap='small', vertical_alignment='center')
-            with info:
-                st.markdown(
-                    f'<div class="ux-list-id">{html.escape(rid)}</div>'
-                    f'<div class="ux-list-sub">{html.escape(format_short_date(row.get("created_at") or row.get("tanggal")))}</div>'
-                    f'<div class="ux-list-sub">{html.escape(safe_text(row.get("site")))}</div>',
-                    unsafe_allow_html=True,
-                )
-            with material:
-                st.markdown(
-                    f'<div class="ux-label">DESKRIPSI MATERIAL</div>'
-                    f'<div class="ux-item-title">{html.escape(safe_text(description))}</div>'
-                    f'<div class="ux-list-sub">Material group: {html.escape(group)}</div>',
-                    unsafe_allow_html=True,
-                )
-                render_inline_material_results(row)
-            with state:
-                st.markdown(status_badge_html(str(row.get('status', ''))), unsafe_allow_html=True)
-                if rejected:
-                    st.markdown(f'<div class="ux-rejection-note">{rejected} item ditolak</div>', unsafe_allow_html=True)
-            with action:
-                if st.button('Lihat detail', key=f'{key_prefix}_detail_{idx}_{rid}', use_container_width=True):
-                    selected = rid
-    return selected
+
+    def clean(value):
+        value = "" if value is None else str(value).strip()
+        return "" if value.casefold() in {"nan", "none", "null", "<na>", "nat"} else value
+
+    labels = {
+        STATUS_SUBMITTED: "Diajukan",
+        STATUS_PENDING_L1: "Menunggu PIC Area",
+        STATUS_PENDING_L2: "Menunggu PIC Keuangan",
+        STATUS_PENDING_L3: "Menunggu PIC Persediaan",
+        STATUS_PENDING_L4: "Menunggu Manager Area",
+        STATUS_APPROVED_FINAL: "Disetujui final",
+        STATUS_REJECTED: "Ditolak",
+        STATUS_REVISION: "Perlu revisi",
+        STATUS_PARTIAL_FINAL: "Sebagian disetujui",
+        STATUS_PARTIAL_REJECTED: "Diproses, sebagian ditolak",
+    }
+    headers = df.head(max_rows) if max_rows else df
+    records = []
+    statuses = []
+    for _, header in headers.iterrows():
+        request_id = clean(header.get("request_id")) or clean(header.get("req_id"))
+        if not request_id:
+            continue
+        created = parse_datetime(
+            clean(header.get("created_at"))
+            or clean(header.get("tanggal_pengajuan"))
+            or clean(header.get("tanggal"))
+        )
+        items = header.get("material_results", [])
+        items = [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
+        if not items:
+            items = [{
+                "item_no": header.get("item_no", ""),
+                "description": clean(header.get("material_description_display")) or clean(header.get("material_name_display")) or clean(header.get("material_name")),
+                "status": header.get("status", ""),
+                "code": "",
+            }]
+        for item in items:
+            status = canonical_status(clean(item.get("status")))
+            code = clean(item.get("code")) if status == STATUS_APPROVED_FINAL else ""
+            if code:
+                result = code
+            elif status == STATUS_APPROVED_FINAL:
+                result = "Belum terbit"
+            elif status == STATUS_REJECTED:
+                result = "Tidak diterbitkan"
+            else:
+                result = "Belum diterbitkan"
+            record = {
+                "No. Permohonan": request_id,
+                "Tanggal Pengajuan": created.date() if created else None,
+                "Site": clean(header.get("site")) or "-",
+                "Item": clean(item.get("item_no")) or "-",
+                "Deskripsi Material": clean(item.get("description")) or "-",
+                "Tahap Persetujuan": labels.get(status, status_label(status)),
+                "Kode Material SAP": result,
+            }
+            if show_area:
+                record["Area"] = clean(header.get("area")) or "-"
+            records.append(record)
+            statuses.append(status)
+
+    if not records:
+        st.info("Belum ada data permohonan yang dapat ditampilkan.")
+        return None
+    view = pd.DataFrame(records)
+    groups = {value: index for index, value in enumerate(view["No. Permohonan"].unique())}
+
+    def style_row(row):
+        background = "#FFFFFF" if groups[row["No. Permohonan"]] % 2 == 0 else "#F5F8FC"
+        styles = [f"background-color:{background};color:#24364B;" for _ in row]
+        status = statuses[row.name]
+        if status == STATUS_APPROVED_FINAL:
+            foreground, fill = "#116149", "#EAF7F0"
+        elif status == STATUS_REJECTED:
+            foreground, fill = "#A32929", "#FDEEEE"
+        elif status == STATUS_REVISION:
+            foreground, fill = "#805100", "#FFF4D6"
+        else:
+            foreground, fill = "#185C9B", "#EAF2FC"
+        styles[0] += "color:#175AA4;font-weight:600;"
+        styles[5] = f"background-color:{fill};color:{foreground};font-weight:600;"
+        if status == STATUS_APPROVED_FINAL:
+            color = "#805100" if row["Kode Material SAP"] == "Belum terbit" else "#116149"
+            styles[6] += f"color:{color};font-weight:600;"
+        return styles
+
+    identities = list(zip(view["No. Permohonan"], view["Item"]))
+    fingerprint = hashlib.sha256(
+        json.dumps([identities, list(view.columns)], ensure_ascii=False).encode()
+    ).hexdigest()[:16]
+    st.caption(
+        f"{view['No. Permohonan'].nunique()} permohonan · {len(view)} baris material. "
+        "Pilih kotak di kiri baris untuk membuka detail di bawah tabel."
+    )
+    event = st.dataframe(
+        view.style.apply(style_row, axis=1),
+        hide_index=True,
+        use_container_width=True,
+        height=min(560, max(100, (len(view) + 1) * 40 + 3)),
+        row_height=40,
+        column_config={
+            "No. Permohonan": st.column_config.TextColumn(pinned=True),
+            "Tanggal Pengajuan": st.column_config.DateColumn(format="DD/MM/YYYY"),
+            "Site": st.column_config.TextColumn(width="medium"),
+            "Item": st.column_config.TextColumn(width="small"),
+            "Deskripsi Material": st.column_config.TextColumn(width="large"),
+            "Tahap Persetujuan": st.column_config.TextColumn(width="medium"),
+            "Kode Material SAP": st.column_config.TextColumn(
+                width="medium",
+                help="Kode ditampilkan setelah persetujuan final. Kode belum terbit ditindaklanjuti PIC Persediaan.",
+            ),
+        },
+        key=f"{key_prefix}_tabel_{fingerprint}",
+        on_select="rerun",
+        selection_mode="single-row",
+    )
+    rows = event.get("selection", {}).get("rows", [])
+    if rows and isinstance(rows[0], int) and 0 <= rows[0] < len(view):
+        return str(view.iloc[rows[0]]["No. Permohonan"])
+    return None
 
 def render_activity_table(df: pd.DataFrame, key_prefix: str, *, max_rows: int = RECENT_ACTIVITY_LIMIT) -> str | None:
     """Compact activity feed emphasizing material identity and current approval position."""
