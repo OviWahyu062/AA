@@ -8197,13 +8197,15 @@ def render_documents_page(user: dict, request_service: RequestService, approval_
             if not entries:
                 st.markdown('<div class="bima-empty">Tidak ada dokumen yang cocok dengan pencarian.</div>', unsafe_allow_html=True)
                 return
-            selected_doc_key = st.radio(
-                "Pilih dokumen",
-                [entry["key"] for entry in entries],
-                format_func=lambda key: entry_by_key[key]["label"],
-                key="document_selected_v2",
-                label_visibility="collapsed",
-            )
+            # Only the document choices scroll; search and heading stay above.
+            with st.container(height=480, border=False, key="document_list_scroll"):
+                selected_doc_key = st.radio(
+                    "Pilih dokumen",
+                    [entry["key"] for entry in entries],
+                    format_func=lambda key: entry_by_key[key]["label"],
+                    key="document_selected_v2",
+                    label_visibility="collapsed",
+                )
 
     selected_entry = entry_by_key[selected_doc_key]
     request_id = selected_entry["request_id"]
