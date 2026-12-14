@@ -44,7 +44,6 @@ _DEPENDENCIES = {
     "pandas": "pandas>=2.2,<3.0",
     "plotly": "plotly>=5.24,<7.0",
     "google.oauth2.service_account": "google-auth>=2.35,<3.0",
-    "googleapiclient.discovery": "google-api-python-client>=2.147,<3.0",
     "reportlab": "reportlab>=4.2,<5.0",
     "fitz": "PyMuPDF>=1.24,<2.0",
     "qrcode": "qrcode[pil]>=7.4,<9.0",
@@ -99,9 +98,6 @@ import fitz
 import qrcode
 import extra_streamlit_components as stx
 from google.oauth2.service_account import Credentials
-from googleapiclient.discovery import build
-from googleapiclient.errors import HttpError
-from googleapiclient.http import MediaIoBaseUpload
 from gspread.utils import rowcol_to_a1
 from reportlab.lib import colors
 from reportlab.lib.utils import ImageReader
@@ -149,7 +145,13 @@ _materialize_embedded_assets()
 # ============================== config.py ==============================
 APP_NAME = "Sistem Master Material"
 COMPANY_NAME = "PT BIMA"
-SPREADSHEET_ID = "1AsIWdxbvHllWbPw2JbIOYOTinn3rIXhAUeMxwJH_bdA"
+# Set spreadsheet_id at the top level of Streamlit Secrets, before any [section].
+# A database switch must be followed by a Streamlit Reboot to clear cached clients.
+# Never fall back to the previous owner's spreadsheet when the setting is missing.
+try:
+    SPREADSHEET_ID = str(st.secrets.get("spreadsheet_id", "") or "").strip()
+except FileNotFoundError:
+    SPREADSHEET_ID = ""
 TIMEZONE = "Asia/Jakarta"
 DATE_DISPLAY_FORMAT = "%d %B %Y"
 DATETIME_DISPLAY_FORMAT = "%d %B %Y %H:%M WIB"
@@ -170,7 +172,7 @@ SHEET_AUDIT = "Audit Log"
 SHEET_SEQUENCE = "System Sequence"
 SHEET_SAP_READY = "SAP READY"
 SHEET_CODE_MASTER = "Master Kode Material"
-SHEET_CATEGORY = "kategori"
+SHEET_CATEGORY = "Kategori"
 
 # User-selected visibility; preserve all worksheets and leave unknown tabs untouched.
 VISIBLE_OPERATIONAL_SHEETS = (
@@ -194,11 +196,6 @@ PELINDO_BIMA_LOGO = IMAGE_DIR / "pelindo_bima_verified.png"
 HEADER_PORT_BG = IMAGE_DIR / "header_port.jpg"
 APPROVAL_TEMPLATE = IMAGE_DIR / "approval_template.png"
 STYLE_CSS = CSS_DIR / "style.css"
-
-# Optional Google Drive integration. The folder ID itself is read from
-# st.secrets["drive_folder_id"], never committed to source control.
-DRIVE_FOLDER_SECRET_KEY = "drive_folder_id"
-DRIVE_PUBLIC_SECRET_KEY = "drive_make_public"
 
 # Dashboard / table defaults.
 RECENT_ACTIVITY_LIMIT = 8
@@ -1005,18 +1002,11 @@ SHEET_SCHEMAS = {
 
 
 # ============================== utils/validators.py ==============================
-URL_PATTERN = re.compile(r"^https?://[^\s]+$", re.IGNORECASE)
-
-
 def required(value: Any) -> bool:
     return value is not None and str(value).strip() != ""
 
 
-def valid_url(value: str) -> bool:
-    return bool(URL_PATTERN.match(str(value or "").strip()))
-
-
-def validate_request_payload(payload: dict, items: list[dict], image_uploaded: bool = False) -> list[str]:
+def validate_request_payload(payload: dict, items: list[dict]) -> list[str]:
     errors: list[str] = []
     for field, label in {
         "nama_pemohon": "Nama Pemohon",
@@ -1030,9 +1020,6 @@ def validate_request_payload(payload: dict, items: list[dict], image_uploaded: b
     }.items():
         if not required(payload.get(field)):
             errors.append(f"{label} wajib diisi.")
-
-    if not image_uploaded:
-        errors.append("Lampiran dokumentasi wajib berupa gambar. Silakan upload gambar terlebih dahulu.")
 
     if not items:
         errors.append("Minimal satu item material harus ditambahkan.")
@@ -1074,7 +1061,6 @@ def validate_password_change(current_password: str, new_password: str, confirm_p
 # ============================== services/sheets_service.py ==============================
 SHEETS_SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
-    "https://www.googleapis.com/auth/drive.file",
 ]
 
 
@@ -1099,11 +1085,29 @@ def get_gspread_client() -> gspread.Client:
 
 @st.cache_resource(show_spinner=False)
 def get_spreadsheet() -> gspread.Spreadsheet:
+    if not SPREADSHEET_ID or SPREADSHEET_ID == "ISI_ID_SPREADSHEET_BARU":
+        raise SheetsServiceError(
+            "Tujuan database belum diatur. Isi spreadsheet_id pada bagian paling atas "
+            "Streamlit Secrets, sebelum [gcp_service_account], lalu Reboot aplikasi."
+        )
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", SPREADSHEET_ID):
+        raise SheetsServiceError(
+            "spreadsheet_id harus berisi ID file Google Sheets, yaitu bagian antara /d/ "
+            "dan /edit pada link spreadsheet. Setelah diperbaiki, Reboot aplikasi."
+        )
     try:
         return get_gspread_client().open_by_key(SPREADSHEET_ID)
+    except SheetsServiceError:
+        raise
     except gspread.SpreadsheetNotFound as exc:
         raise SheetsServiceError(
-            "Spreadsheet tidak ditemukan atau belum dibagikan kepada service account."
+            "Spreadsheet tidak ditemukan. Periksa spreadsheet_id dan bagikan spreadsheet "
+            "kepada client_email dalam [gcp_service_account] sebagai Editor."
+        ) from exc
+    except PermissionError as exc:
+        raise SheetsServiceError(
+            "Akses spreadsheet ditolak. Periksa izin Editor untuk client_email dalam "
+            "[gcp_service_account] dan aktifkan Google Sheets API pada project akun tersebut."
         ) from exc
     except Exception as exc:
         raise SheetsServiceError("Koneksi ke spreadsheet gagal. Periksa Google Sheets API dan jaringan.") from exc
@@ -2146,12 +2150,8 @@ class RequestService:
         payload: dict[str, Any],
         items: list[dict[str, Any]],
         user: dict[str, Any],
-        image_url: str = "",
     ) -> str:
-        # Server-side validation: no request may be created without an uploaded image link.
-        if not image_url or not valid_url(image_url):
-            raise SheetsServiceError("Lampiran gambar wajib diupload sebelum permintaan dibuat.")
-        errors = validate_request_payload(payload, items, image_uploaded=True)
+        errors = validate_request_payload(payload, items)
         if errors:
             raise SheetsServiceError("\n".join(errors))
         if not worksheet_exists(SHEET_REQUESTS):
@@ -2180,7 +2180,8 @@ class RequestService:
             "storage_location": payload.get("storage_location", ""),
             "valuation_class": payload.get("valuation_class", ""),
             "document_url": payload.get("document_url", ""),
-            "image_url": image_url,
+            # Retain the historical column; new requests do not upload images.
+            "image_url": "",
             "status": STATUS_PENDING_L1,
             "current_level": "L1",
             "last_action_at": created_at,
@@ -4062,98 +4063,6 @@ class ApprovalService:
         return STATUS_REJECTED
 
 
-# ============================== services/drive_service.py ==============================
-DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive"]
-
-
-class DriveStorageError(RuntimeError):
-    pass
-
-
-def _format_drive_error(exc: Exception) -> str:
-    """Return actionable Google Drive error details without exposing credentials."""
-    status = getattr(getattr(exc, "resp", None), "status", None)
-    detail = ""
-    content = getattr(exc, "content", b"")
-    try:
-        raw = content.decode("utf-8", errors="replace") if isinstance(content, bytes) else str(content)
-        payload = json.loads(raw) if raw else {}
-        error_payload = payload.get("error", {}) if isinstance(payload, dict) else {}
-        message = str(error_payload.get("message", "")).strip()
-        errors = error_payload.get("errors", []) if isinstance(error_payload, dict) else []
-        reasons = [str(item.get("reason", "")).strip() for item in errors if isinstance(item, dict) and item.get("reason")]
-        detail = "; ".join([*reasons, message]).strip("; ")
-    except Exception:
-        detail = str(exc).strip()
-
-    detail = " ".join(detail.split())[:500]
-    if status is not None:
-        return f"Google Drive menolak permintaan (HTTP {status}). {detail or type(exc).__name__}"
-    return f"{type(exc).__name__}: {detail or 'Tidak ada detail tambahan dari Google Drive.'}"
-
-
-@st.cache_resource(show_spinner=False)
-def get_drive_service():
-    try:
-        info = dict(st.secrets["gcp_service_account"])
-        creds = Credentials.from_service_account_info(info, scopes=DRIVE_SCOPES)
-        return build("drive", "v3", credentials=creds, cache_discovery=False)
-    except Exception as exc:
-        raise DriveStorageError(
-            f"Google Drive API tidak dapat diinisialisasi ({type(exc).__name__}: {str(exc)[:300]}). "
-            "Periksa struktur [gcp_service_account] dan validitas key pada Streamlit Secrets."
-        ) from exc
-
-
-def drive_configured() -> bool:
-    try:
-        return bool(str(st.secrets.get(DRIVE_FOLDER_SECRET_KEY, "")).strip())
-    except Exception:
-        return False
-
-
-def upload_file(data: bytes, filename: str, mime_type: str = "application/octet-stream") -> str:
-    try:
-        folder_id = str(st.secrets.get(DRIVE_FOLDER_SECRET_KEY, "")).strip()
-    except Exception:
-        folder_id = ""
-    if not folder_id:
-        raise DriveStorageError(
-            "Upload gambar memerlukan drive_folder_id pada Streamlit Secrets. Hapus file upload atau konfigurasi Google Drive."
-        )
-
-    safe_name = Path(filename).name
-    media = MediaIoBaseUpload(io.BytesIO(data), mimetype=mime_type, resumable=False)
-    metadata = {"name": safe_name, "parents": [folder_id]}
-    try:
-        service = get_drive_service()
-        result = service.files().create(
-            body=metadata,
-            media_body=media,
-            fields="id,webViewLink",
-            supportsAllDrives=True,
-        ).execute()
-        file_id = result["id"]
-        make_public = bool(st.secrets.get(DRIVE_PUBLIC_SECRET_KEY, False))
-        if make_public:
-            service.permissions().create(
-                fileId=file_id,
-                body={"role": "reader", "type": "anyone"},
-                supportsAllDrives=True,
-            ).execute()
-        return result.get("webViewLink") or f"https://drive.google.com/file/d/{file_id}/view"
-    except DriveStorageError:
-        raise
-    except HttpError as exc:
-        raise DriveStorageError(_format_drive_error(exc)) from exc
-    except Exception as exc:
-        raise DriveStorageError(
-            f"Upload gambar gagal ({type(exc).__name__}: {str(exc)[:400]}). "
-            "Periksa akses folder, Drive API, dan konfigurasi Google Drive."
-        ) from exc
-
-
-
 # ============================== services/document_verification.py ==============================
 # Item decisions can be published independently of the other items in a request.
 # The verifier uses a separate key for every item so QR tokens never overwrite
@@ -5636,6 +5545,152 @@ def render_request_table(
                     selected = rid
     return selected
 
+_HISTORY_TABLE_COLUMNS = [
+    "No. Permohonan", "Tanggal", "Site", "Item",
+    "Deskripsi Material", "Status Item", "Kode Material SAP",
+]
+
+
+def _history_material_items(row: Any) -> list[dict[str, Any]]:
+    """Use the public per-item results, never a header's draft SAP code."""
+    results = row.get("material_results", [])
+    if isinstance(results, list):
+        items = [item for item in results if isinstance(item, dict)]
+        if items:
+            return items
+    return [{
+        "item_no": row.get("item_no", ""),
+        "description": row.get("material_description_display")
+            or row.get("material_name_display") or row.get("material_name", ""),
+        "status": row.get("status", ""),
+        "code": "",
+    }]
+
+
+def _history_search_text(row: Any) -> str:
+    """Search all item descriptions and public codes, including later items."""
+    values = [row.get(field, "") for field in (
+        "request_id", "material_name_display", "material_description_display",
+        "material_group_display", "site",
+    )]
+    for item in _history_material_items(row):
+        values.append(item.get("description", ""))
+        if canonical_status(item.get("status", "")) == STATUS_APPROVED_FINAL:
+            values.append(item.get("code", ""))
+    return " ".join(_description_part(value) for value in values).casefold()
+
+
+def _history_table_data(df: pd.DataFrame) -> pd.DataFrame:
+    """One row per material keeps each status and SAP result unambiguous."""
+    records = []
+    if df is None or df.empty:
+        return pd.DataFrame(columns=_HISTORY_TABLE_COLUMNS)
+    for _, row in df.iterrows():
+        request_id = _description_part(row.get("request_id", ""))
+        if not request_id:
+            continue
+        created = parse_datetime(row.get("created_at") or row.get("tanggal_pengajuan"))
+        for item in _history_material_items(row):
+            status = canonical_status(item.get("status", ""))
+            code = material_code_value(item.get("code", "")) if status == STATUS_APPROVED_FINAL else ""
+            if status == STATUS_APPROVED_FINAL:
+                result = code or "Belum terbit (L3)"
+            elif status == STATUS_REJECTED:
+                result = "Tidak diterbitkan"
+            else:
+                result = "Menunggu approval L4"
+            records.append({
+                "No. Permohonan": request_id,
+                "Tanggal": created.date() if created else None,
+                "Site": safe_text(row.get("site", "")),
+                "Item": _description_part(item.get("item_no", "")) or "-",
+                "Deskripsi Material": safe_text(item.get("description", "")),
+                "Status Item": status_label(status),
+                "Kode Material SAP": result,
+            })
+    return pd.DataFrame(records, columns=_HISTORY_TABLE_COLUMNS)
+
+
+def _history_table_row_style(row: pd.Series, group_index: int) -> list[str]:
+    background = "#FFFFFF" if group_index % 2 == 0 else "#F5F9FD"
+    styles = [f"background-color: {background}; color: #28465E;" for _ in row]
+    styles[row.index.get_loc("No. Permohonan")] += " color: #0868B2; font-weight: 600;"
+    status = canonical_status(row["Status Item"])
+    palette = {
+        STATUS_APPROVED_FINAL: ("#E8F6EF", "#087849"),
+        STATUS_REJECTED: ("#FDECEC", "#BC3434"),
+        STATUS_PARTIAL_REJECTED: ("#FFF0E9", "#B9581A"),
+        STATUS_PENDING_L1: ("#EAF3FF", "#176BB1"),
+        STATUS_PENDING_L2: ("#F0EDFC", "#6B4DB3"),
+        STATUS_PENDING_L3: ("#FFF4D9", "#9B6A06"),
+        STATUS_PENDING_L4: ("#FFF0E1", "#AD651E"),
+    }
+    status_bg, status_fg = palette.get(status, ("#EFF3F7", "#536B80"))
+    styles[row.index.get_loc("Status Item")] = (
+        f"background-color: {status_bg}; color: {status_fg}; font-weight: 600;"
+    )
+    if status == STATUS_APPROVED_FINAL:
+        color = "#A86B08" if row["Kode Material SAP"] == "Belum terbit (L3)" else "#087849"
+        styles[row.index.get_loc("Kode Material SAP")] += f" color: {color}; font-weight: 600;"
+    return styles
+
+
+def _history_table_key(view: pd.DataFrame, key_prefix: str) -> str:
+    # Positional selections must not survive a change in the displayed rows.
+    identities = list(zip(view["No. Permohonan"], view["Item"]))
+    fingerprint = hashlib.sha256(json.dumps(identities, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
+    return f"{key_prefix}_grid_{fingerprint}"
+
+
+def _history_selected_request(view: pd.DataFrame, event: Any) -> str | None:
+    rows = event.get("selection", {}).get("rows", []) if event is not None else []
+    if not rows:
+        return None
+    position = rows[0]
+    if not isinstance(position, int) or not 0 <= position < len(view):
+        return None
+    # Streamlit reports the original displayed-row position even after UI sorting.
+    return str(view.iloc[position]["No. Permohonan"])
+
+
+def render_history_table(df: pd.DataFrame, key_prefix: str) -> str | None:
+    view = _history_table_data(df)
+    if view.empty:
+        st.info("Belum ada permohonan yang sesuai dengan filter.")
+        return None
+    st.caption(
+        f"{view['No. Permohonan'].nunique()} permohonan · {len(view)} item material. "
+        "Satu baris untuk setiap item. Pilih kotak di kiri baris untuk membuka detail di bawah tabel."
+    )
+    group_order = {request_id: idx for idx, request_id in enumerate(view["No. Permohonan"].unique())}
+    styled = view.style.apply(
+        lambda row: _history_table_row_style(row, group_order[row["No. Permohonan"]]), axis=1,
+    )
+    event = st.dataframe(
+        styled,
+        hide_index=True,
+        use_container_width=True,
+        height=min(560, max(90, (len(view) + 1) * 40 + 3)),
+        row_height=40,
+        column_config={
+            "No. Permohonan": st.column_config.TextColumn("No. Permohonan", pinned=True),
+            "Tanggal": st.column_config.DateColumn("Tanggal", format="DD/MM/YYYY"),
+            "Site": st.column_config.TextColumn("Site", width="medium"),
+            "Item": st.column_config.TextColumn("Item", width="small"),
+            "Deskripsi Material": st.column_config.TextColumn("Deskripsi Material", width="large"),
+            "Status Item": st.column_config.TextColumn("Status Item"),
+            "Kode Material SAP": st.column_config.TextColumn(
+                "Kode Material SAP", width="medium",
+                help="Kode ditampilkan setelah final approval L4. Kode yang belum terbit ditandai untuk tindak lanjut PIC Persediaan L3.",
+            ),
+        },
+        key=_history_table_key(view, key_prefix),
+        on_select="rerun",
+        selection_mode="single-row",
+    )
+    return _history_selected_request(view, event)
+
+
 def render_activity_table(df: pd.DataFrame, key_prefix: str, *, max_rows: int = RECENT_ACTIVITY_LIMIT) -> str | None:
     """Compact activity feed emphasizing material identity and current approval position."""
     if df is None or df.empty:
@@ -6909,7 +6964,7 @@ def render_request_form_page(user: dict, request_service: RequestService, approv
     page_intro_banner(
         "Cara mengajukan material",
         "1. Pilih area dan site. 2. Lengkapi spesifikasi material. "
-        "3. Isi atribut SAP. 4. Tambahkan lampiran dan kirim. "
+        "3. Isi atribut SAP. 4. Kirim permintaan. "
         "Setiap item akan diperiksa berurutan mulai dari PIC Area (L1).",
     )
 
@@ -7102,20 +7157,6 @@ def render_request_form_page(user: dict, request_service: RequestService, approv
         # Keep the existing backend schema satisfied by using the first item's material description.
         description = items[0]["material_name"].strip() if items else ""
 
-        st.markdown('<div class="bima-form-divider"></div>', unsafe_allow_html=True)
-        _panel_head(4, "Lampiran Dokumentasi", "Upload gambar wajib. Tautan gambar akan tersimpan otomatis ke Google Sheets.")
-        image_file = st.file_uploader(
-            "Upload Gambar Dokumentasi *",
-            type=["png", "jpg", "jpeg", "webp"],
-            key="req_image_upload",
-            help="Format: PNG, JPG, JPEG, atau WEBP. Gambar wajib diunggah sebelum mengirim permintaan.",
-        )
-        st.caption("Lampiran TKDN tidak digunakan sesuai revisi dokumen acuan. Link gambar dibuat otomatis setelah upload.")
-        if image_file is not None:
-            st.image(image_file, caption=f"Pratinjau: {image_file.name}", width=320)
-        if not drive_configured():
-            st.warning("Penyimpanan gambar membutuhkan konfigurasi drive_folder_id di Streamlit Secrets. Hubungi admin sebelum mengirim permintaan.")
-
         payload = {
             "nama_pemohon": nama_pemohon,
             "tanggal_pengajuan": tanggal_pengajuan.isoformat(),
@@ -7142,9 +7183,7 @@ def render_request_form_page(user: dict, request_service: RequestService, approv
             submit_clicked = st.button("Kirim Permintaan Master Material", key="submit_request", type="primary", use_container_width=True, disabled=st.session_state["is_submitting_request"] or invalid_descriptions)
 
     if submit_clicked:
-        errors = validate_request_payload(payload, items, image_uploaded=image_file is not None)
-        if not drive_configured():
-            errors.append("Upload gambar belum dapat disimpan karena drive_folder_id di Streamlit Secrets belum dikonfigurasi.")
+        errors = validate_request_payload(payload, items)
         if errors:
             for error in errors:
                 st.error(error)
@@ -7152,20 +7191,12 @@ def render_request_form_page(user: dict, request_service: RequestService, approv
             st.session_state["is_submitting_request"] = True
             try:
                 with st.spinner("Menyimpan permintaan dan memperbarui workflow approval..."):
-                    # The file uploader is required and validated before this branch.
-                    # Save the generated Google Drive URL in Data Permohonan.image_url.
-                    image_url = upload_file(
-                        image_file.getvalue(), image_file.name,
-                        image_file.type or "application/octet-stream",
-                    )
-                    if not image_url or not valid_url(image_url):
-                        raise DriveStorageError("Upload gambar tidak menghasilkan link yang valid. Permintaan belum disimpan.")
-                    request_id = request_service.create_request(payload, items, user, image_url=image_url)
+                    request_id = request_service.create_request(payload, items, user)
                 st.session_state["last_success_text"] = f"Permintaan {request_id} berhasil dikirim. Status awal: Pending L1."
                 st.session_state["request_success_message"] = True
                 st.session_state["request_reset_pending"] = True
                 st.rerun()
-            except (DriveStorageError, Exception) as exc:
+            except Exception as exc:
                 st.error(str(exc))
             finally:
                 st.session_state["is_submitting_request"] = False
@@ -7289,7 +7320,6 @@ def _reset_request_widgets() -> None:
         "req_storage_location",
         "req_valuation_class",
         "req_document_url",
-        "req_image_upload",
         "request_form_selected",
     }
     for key in list(st.session_state.keys()):
@@ -7634,12 +7664,15 @@ def render_request_history_page(user: dict, request_service: RequestService, app
             period = st.date_input("Periode", value=(date.today() - timedelta(days=90), date.today()), key="history_period")
         with f2:
             status_options = ["Semua"] + sorted(v for v in status_series.unique() if v)
-            status_filter = st.selectbox("Status", status_options, key="history_status")
+            status_filter = st.selectbox(
+                "Status permohonan", status_options, key="history_status",
+                format_func=lambda value: "Semua" if value == "Semua" else status_label(value),
+            )
         with f3:
             site_options = ["Semua"] + (sorted(v for v in df["site"].astype(str).unique() if v) if not df.empty else [])
             site_filter = st.selectbox("Area / Site", site_options, key="history_site")
         with f4:
-            material_search = st.text_input("Nama Material", key="history_material", placeholder="Cari nama, REQ ID, atau kode material")
+            material_search = st.text_input("Cari material / permohonan", key="history_material", placeholder="Nama, merek, part number, REQ ID, atau kode SAP")
 
     st.markdown('<div class="bima-vgap-12"></div>', unsafe_allow_html=True)
     if df.empty:
@@ -7666,28 +7699,27 @@ def render_request_history_page(user: dict, request_service: RequestService, app
             filtered = filtered[filtered["status"].astype(str) == status_filter]
         if site_filter != "Semua":
             filtered = filtered[filtered["site"].astype(str) == site_filter]
-        if material_search.strip():
-            q = material_search.strip().lower()
-            filtered = filtered[
-                filtered["request_id"].astype(str).str.lower().str.contains(q, na=False)
-                | filtered["material_name_display"].astype(str).str.lower().str.contains(q, na=False, regex=False)
-                | filtered["kode_material_display"].astype(str).str.lower().str.contains(q, na=False, regex=False)
-            ]
+        if material_search.strip() and not filtered.empty:
+            q = material_search.strip().casefold()
+            searchable = filtered.apply(_history_search_text, axis=1)
+            filtered = filtered[searchable.str.contains(q, na=False, regex=False)]
 
     st.markdown('<div class="bima-vgap-16"></div>', unsafe_allow_html=True)
-    with st.container(border=True):
+    with st.container(border=True, key="history_table_panel"):
         st.markdown('<span class="bima-list-panel-marker"></span>', unsafe_allow_html=True)
-        section_heading("Daftar Riwayat Permohonan", f"{len(filtered)} request ditemukan")
-        selected = render_request_table(filtered.reset_index(drop=True), "history_table")
+        section_heading("Daftar Riwayat Permohonan", f"{len(filtered)} permohonan ditemukan")
+        selected = render_history_table(filtered.reset_index(drop=True), "history_table")
     if selected:
         st.session_state["history_selected_request"] = selected
+    else:
+        st.session_state.pop("history_selected_request", None)
     selected = st.session_state.get("history_selected_request", "")
     if selected:
         detail = request_service.get_scoped_request(selected, user)
         if detail:
             st.markdown('<div class="bima-vgap-16"></div>', unsafe_allow_html=True)
             with st.container(border=True):
-                section_heading("Detail Permohonan")
+                section_heading("Detail Permohonan", selected)
                 render_request_detail(detail, approval_service.get_history(selected))
 
             rejected_items = detail.items[
@@ -9812,6 +9844,9 @@ def _render_app() -> None:
                 ensure_sheet_columns(SHEET_APPROVALS, APPROVAL_HEADERS)
             if SHEET_DOCUMENTS in existing_titles:
                 ensure_sheet_columns(SHEET_DOCUMENTS, DOCUMENT_HEADERS)
+            if SHEET_PROFILE in existing_titles:
+                # The new workbook may already contain an empty Profile tab.
+                ensure_sheet_columns(SHEET_PROFILE, PROFILE_HEADERS)
             if SHEET_ACTIVITY in existing_titles:
                 ensure_sheet_columns(SHEET_ACTIVITY, ACTIVITY_HEADERS)
         st.session_state["worksheets_checked_material_code_v1"] = True
