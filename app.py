@@ -5545,152 +5545,6 @@ def render_request_table(
                     selected = rid
     return selected
 
-_HISTORY_TABLE_COLUMNS = [
-    "No. Permohonan", "Tanggal", "Site", "Item",
-    "Deskripsi Material", "Status Item", "Kode Material SAP",
-]
-
-
-def _history_material_items(row: Any) -> list[dict[str, Any]]:
-    """Use the public per-item results, never a header's draft SAP code."""
-    results = row.get("material_results", [])
-    if isinstance(results, list):
-        items = [item for item in results if isinstance(item, dict)]
-        if items:
-            return items
-    return [{
-        "item_no": row.get("item_no", ""),
-        "description": row.get("material_description_display")
-            or row.get("material_name_display") or row.get("material_name", ""),
-        "status": row.get("status", ""),
-        "code": "",
-    }]
-
-
-def _history_search_text(row: Any) -> str:
-    """Search all item descriptions and public codes, including later items."""
-    values = [row.get(field, "") for field in (
-        "request_id", "material_name_display", "material_description_display",
-        "material_group_display", "site",
-    )]
-    for item in _history_material_items(row):
-        values.append(item.get("description", ""))
-        if canonical_status(item.get("status", "")) == STATUS_APPROVED_FINAL:
-            values.append(item.get("code", ""))
-    return " ".join(_description_part(value) for value in values).casefold()
-
-
-def _history_table_data(df: pd.DataFrame) -> pd.DataFrame:
-    """One row per material keeps each status and SAP result unambiguous."""
-    records = []
-    if df is None or df.empty:
-        return pd.DataFrame(columns=_HISTORY_TABLE_COLUMNS)
-    for _, row in df.iterrows():
-        request_id = _description_part(row.get("request_id", ""))
-        if not request_id:
-            continue
-        created = parse_datetime(row.get("created_at") or row.get("tanggal_pengajuan"))
-        for item in _history_material_items(row):
-            status = canonical_status(item.get("status", ""))
-            code = material_code_value(item.get("code", "")) if status == STATUS_APPROVED_FINAL else ""
-            if status == STATUS_APPROVED_FINAL:
-                result = code or "Belum terbit (L3)"
-            elif status == STATUS_REJECTED:
-                result = "Tidak diterbitkan"
-            else:
-                result = "Menunggu approval L4"
-            records.append({
-                "No. Permohonan": request_id,
-                "Tanggal": created.date() if created else None,
-                "Site": safe_text(row.get("site", "")),
-                "Item": _description_part(item.get("item_no", "")) or "-",
-                "Deskripsi Material": safe_text(item.get("description", "")),
-                "Status Item": status_label(status),
-                "Kode Material SAP": result,
-            })
-    return pd.DataFrame(records, columns=_HISTORY_TABLE_COLUMNS)
-
-
-def _history_table_row_style(row: pd.Series, group_index: int) -> list[str]:
-    background = "#FFFFFF" if group_index % 2 == 0 else "#F5F9FD"
-    styles = [f"background-color: {background}; color: #28465E;" for _ in row]
-    styles[row.index.get_loc("No. Permohonan")] += " color: #0868B2; font-weight: 600;"
-    status = canonical_status(row["Status Item"])
-    palette = {
-        STATUS_APPROVED_FINAL: ("#E8F6EF", "#087849"),
-        STATUS_REJECTED: ("#FDECEC", "#BC3434"),
-        STATUS_PARTIAL_REJECTED: ("#FFF0E9", "#B9581A"),
-        STATUS_PENDING_L1: ("#EAF3FF", "#176BB1"),
-        STATUS_PENDING_L2: ("#F0EDFC", "#6B4DB3"),
-        STATUS_PENDING_L3: ("#FFF4D9", "#9B6A06"),
-        STATUS_PENDING_L4: ("#FFF0E1", "#AD651E"),
-    }
-    status_bg, status_fg = palette.get(status, ("#EFF3F7", "#536B80"))
-    styles[row.index.get_loc("Status Item")] = (
-        f"background-color: {status_bg}; color: {status_fg}; font-weight: 600;"
-    )
-    if status == STATUS_APPROVED_FINAL:
-        color = "#A86B08" if row["Kode Material SAP"] == "Belum terbit (L3)" else "#087849"
-        styles[row.index.get_loc("Kode Material SAP")] += f" color: {color}; font-weight: 600;"
-    return styles
-
-
-def _history_table_key(view: pd.DataFrame, key_prefix: str) -> str:
-    # Positional selections must not survive a change in the displayed rows.
-    identities = list(zip(view["No. Permohonan"], view["Item"]))
-    fingerprint = hashlib.sha256(json.dumps(identities, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
-    return f"{key_prefix}_grid_{fingerprint}"
-
-
-def _history_selected_request(view: pd.DataFrame, event: Any) -> str | None:
-    rows = event.get("selection", {}).get("rows", []) if event is not None else []
-    if not rows:
-        return None
-    position = rows[0]
-    if not isinstance(position, int) or not 0 <= position < len(view):
-        return None
-    # Streamlit reports the original displayed-row position even after UI sorting.
-    return str(view.iloc[position]["No. Permohonan"])
-
-
-def render_history_table(df: pd.DataFrame, key_prefix: str) -> str | None:
-    view = _history_table_data(df)
-    if view.empty:
-        st.info("Belum ada permohonan yang sesuai dengan filter.")
-        return None
-    st.caption(
-        f"{view['No. Permohonan'].nunique()} permohonan · {len(view)} item material. "
-        "Satu baris untuk setiap item. Pilih kotak di kiri baris untuk membuka detail di bawah tabel."
-    )
-    group_order = {request_id: idx for idx, request_id in enumerate(view["No. Permohonan"].unique())}
-    styled = view.style.apply(
-        lambda row: _history_table_row_style(row, group_order[row["No. Permohonan"]]), axis=1,
-    )
-    event = st.dataframe(
-        styled,
-        hide_index=True,
-        use_container_width=True,
-        height=min(560, max(90, (len(view) + 1) * 40 + 3)),
-        row_height=40,
-        column_config={
-            "No. Permohonan": st.column_config.TextColumn("No. Permohonan", pinned=True),
-            "Tanggal": st.column_config.DateColumn("Tanggal", format="DD/MM/YYYY"),
-            "Site": st.column_config.TextColumn("Site", width="medium"),
-            "Item": st.column_config.TextColumn("Item", width="small"),
-            "Deskripsi Material": st.column_config.TextColumn("Deskripsi Material", width="large"),
-            "Status Item": st.column_config.TextColumn("Status Item"),
-            "Kode Material SAP": st.column_config.TextColumn(
-                "Kode Material SAP", width="medium",
-                help="Kode ditampilkan setelah final approval L4. Kode yang belum terbit ditandai untuk tindak lanjut PIC Persediaan L3.",
-            ),
-        },
-        key=_history_table_key(view, key_prefix),
-        on_select="rerun",
-        selection_mode="single-row",
-    )
-    return _history_selected_request(view, event)
-
-
 def render_activity_table(df: pd.DataFrame, key_prefix: str, *, max_rows: int = RECENT_ACTIVITY_LIMIT) -> str | None:
     """Compact activity feed emphasizing material identity and current approval position."""
     if df is None or df.empty:
@@ -7632,119 +7486,204 @@ def render_approval_page(user: dict, request_service: RequestService, approval_s
             st.session_state["approval_processing"] = False
 
 # ============================== pages_app/request_history.py ==============================
-def render_request_history_page(user: dict, request_service: RequestService, approval_service: ApprovalService) -> None:
+def render_request_history_page(user, request_service, approval_service):
     if normalize_role(str(user.get("role", ""))) != ROLE_USER:
         st.error("Riwayat Permohonan hanya tersedia untuk Pemohon.")
         return
 
-    head_left, head_right = st.columns([5.4, 1.35], gap="small", vertical_alignment="bottom")
-    with head_left:
-        page_heading("Riwayat Permohonan", "Daftar seluruh permintaan master material yang telah Anda ajukan")
-    with head_right:
-        if st.button("Buat Permintaan Baru", key="history_new_request", type="primary", use_container_width=True):
+    def text(value):
+        value = "" if value is None else str(value).strip()
+        return "" if value.casefold() in {"nan", "none", "null", "<na>", "nat"} else value
+
+    labels = {
+        STATUS_SUBMITTED: "Diajukan",
+        STATUS_PENDING_L1: "Menunggu PIC Area",
+        STATUS_PENDING_L2: "Menunggu PIC Keuangan",
+        STATUS_PENDING_L3: "Menunggu PIC Persediaan",
+        STATUS_PENDING_L4: "Menunggu Manager Area",
+        STATUS_APPROVED_FINAL: "Disetujui final",
+        STATUS_REJECTED: "Ditolak",
+        STATUS_REVISION: "Perlu revisi",
+        STATUS_PARTIAL_FINAL: "Sebagian disetujui",
+        STATUS_PARTIAL_REJECTED: "Diproses, sebagian ditolak",
+    }
+    columns = [
+        "No. Permohonan", "Tanggal Pengajuan", "Site", "Item",
+        "Deskripsi Material", "Tahap Persetujuan", "Kode Material SAP",
+    ]
+    today = now_jakarta().date()
+
+    def reset_filters():
+        st.session_state["riwayat_periode_v2"] = (today - timedelta(days=90), today)
+        st.session_state["riwayat_status_v2"] = "Semua"
+        st.session_state["riwayat_site_v2"] = "Semua"
+        st.session_state["riwayat_cari_v2"] = ""
+
+    st.markdown("""
+        <style>
+        div.st-key-riwayat_filter_v2, div.st-key-riwayat_tabel_v2 {
+            background: #FFFFFF !important;
+            border: 1px solid #DCE4ED !important;
+            border-radius: 12px !important;
+            box-shadow: none !important;
+        }
+        </style>
+    """, unsafe_allow_html=True)
+
+    heading, action = st.columns([4, 1], gap="small")
+    with heading:
+        page_heading("Riwayat Permohonan", "Pantau persetujuan dan penerbitan kode material.")
+    with action:
+        if st.button("Ajukan permohonan", key="riwayat_baru_v2", type="primary", use_container_width=True):
             st.session_state["current_page"] = PAGE_REQUEST_FORM
             st.rerun()
 
-    page_intro_banner(
-        "Riwayat Permohonan",
-        "Pantau seluruh request yang pernah diajukan, termasuk item yang masih diproses, telah selesai, atau telah ditolak sebagai keputusan final approval.",
-    )
-    if st.button("Perbarui hasil kode material", key="history_refresh_codes"):
+    if st.button("Perbarui data", key="riwayat_refresh_v2"):
         clear_data_cache(SHEET_REQUESTS)
         clear_data_cache(SHEET_APPROVALS)
         st.rerun()
-    df = request_service.get_scoped_headers(user)
-    status_series = df["status"].astype(str) if not df.empty else pd.Series(dtype=str)
 
-    with st.container(border=True):
-        st.markdown('<span class="bima-filter-marker bima-filter-card-marker"></span>', unsafe_allow_html=True)
-        st.markdown('<div class="bima-filter-title"><strong>Filter Riwayat</strong><span>Saring request berdasarkan periode, status, site, atau nama material.</span></div>', unsafe_allow_html=True)
-        f1, f2, f3, f4 = st.columns([1.5, 1.15, 1.2, 1.8], gap="small")
-        with f1:
-            period = st.date_input("Periode", value=(date.today() - timedelta(days=90), date.today()), key="history_period")
-        with f2:
-            status_options = ["Semua"] + sorted(v for v in status_series.unique() if v)
-            status_filter = st.selectbox(
-                "Status permohonan", status_options, key="history_status",
-                format_func=lambda value: "Semua" if value == "Semua" else status_label(value),
+    headers = request_service.get_scoped_headers(user)
+    records = []
+    for _, header in headers.iterrows():
+        request_id = text(header.get("request_id"))
+        if not request_id:
+            continue
+        created = parse_datetime(text(header.get("created_at")) or text(header.get("tanggal_pengajuan")))
+        results = header.get("material_results", [])
+        results = [item for item in results if isinstance(item, dict)] if isinstance(results, list) else []
+        if not results:
+            detail = request_service.get_scoped_request(request_id, user)
+            results = material_result_summary(detail.items) if detail else []
+        for item in results:
+            status = canonical_status(text(item.get("status")))
+            code = text(item.get("code")) if status == STATUS_APPROVED_FINAL else ""
+            result = code or (
+                "Belum terbit" if status == STATUS_APPROVED_FINAL
+                else "Tidak diterbitkan" if status == STATUS_REJECTED
+                else "Belum diterbitkan"
             )
-        with f3:
-            site_options = ["Semua"] + (sorted(v for v in df["site"].astype(str).unique() if v) if not df.empty else [])
-            site_filter = st.selectbox("Area / Site", site_options, key="history_site")
-        with f4:
-            material_search = st.text_input("Cari material / permohonan", key="history_material", placeholder="Nama, merek, part number, REQ ID, atau kode SAP")
+            records.append({
+                "No. Permohonan": request_id,
+                "Tanggal Pengajuan": created.date() if created else None,
+                "Site": text(header.get("site")) or "-",
+                "Item": text(item.get("item_no")) or "-",
+                "Deskripsi Material": text(item.get("description")) or "-",
+                "Tahap Persetujuan": labels.get(status, status_label(status)),
+                "Kode Material SAP": result,
+                "_status": status,
+            })
+    data = pd.DataFrame(records, columns=columns + ["_status"])
+    status_options = ["Semua"] + sorted(data["_status"].unique().tolist())
+    site_options = ["Semua"] + sorted(data["Site"].unique().tolist())
+    for key, options in (("riwayat_status_v2", status_options), ("riwayat_site_v2", site_options)):
+        if st.session_state.get(key, "Semua") not in options:
+            st.session_state[key] = "Semua"
 
-    st.markdown('<div class="bima-vgap-12"></div>', unsafe_allow_html=True)
-    if df.empty:
-        pending_request_count = rejected_request_count = approved_request_count = 0
-    else:
-        pending_counts = pd.to_numeric(df.get("pending_item_count", 0), errors="coerce").fillna(0)
-        rejected_counts = pd.to_numeric(df.get("rejected_item_count", 0), errors="coerce").fillna(0)
-        pending_request_count = int((pending_counts > 0).sum())
-        rejected_request_count = int((rejected_counts > 0).sum())
-        approved_request_count = int((status_series == STATUS_APPROVED_FINAL).sum())
-    render_four_metrics([
-        ("Total Permintaan", str(len(df)), "Seluruh request Anda", COLOR_PRIMARY),
-        ("Pending Approval", str(pending_request_count), "Request dengan item masih diproses", "#F2B544"),
-        ("Approved Final", str(approved_request_count), "Seluruh item selesai sampai L4", COLOR_SUCCESS),
-        ("Rejected", str(rejected_request_count), "Request yang memiliki item ditolak", COLOR_DANGER),
-    ])
+    with st.container(border=True, key="riwayat_filter_v2"):
+        search_col, period_col, status_col, site_col = st.columns([2, 1.5, 1.5, 1.5])
+        with search_col:
+            query = st.text_input("Cari permohonan atau material", key="riwayat_cari_v2", placeholder="Nomor, deskripsi, atau kode SAP")
+        with period_col:
+            period = st.date_input("Periode pengajuan", value=(today - timedelta(days=90), today), key="riwayat_periode_v2")
+        with status_col:
+            selected_status = st.selectbox("Status item", status_options, key="riwayat_status_v2", format_func=lambda value: labels.get(value, value))
+        with site_col:
+            selected_site = st.selectbox("Site", site_options, key="riwayat_site_v2")
+        st.button("Reset filter", key="riwayat_reset_v2", on_click=reset_filters)
 
-    filtered = df.copy()
-    if not filtered.empty:
-        dates = pd.to_datetime(filtered["created_at"], errors="coerce").dt.date
-        if isinstance(period, tuple) and len(period) == 2:
-            filtered = filtered[(dates >= period[0]) & (dates <= period[1])]
-        if status_filter != "Semua":
-            filtered = filtered[filtered["status"].astype(str) == status_filter]
-        if site_filter != "Semua":
-            filtered = filtered[filtered["site"].astype(str) == site_filter]
-        if material_search.strip() and not filtered.empty:
-            q = material_search.strip().casefold()
-            searchable = filtered.apply(_history_search_text, axis=1)
-            filtered = filtered[searchable.str.contains(q, na=False, regex=False)]
+    filtered = data.copy()
+    if isinstance(period, (tuple, list)) and len(period) == 2:
+        start, end = period
+        filtered = filtered[filtered["Tanggal Pengajuan"].map(lambda value: value is not None and start <= value <= end).astype(bool)]
+    if selected_status != "Semua":
+        filtered = filtered[filtered["_status"] == selected_status]
+    if selected_site != "Semua":
+        filtered = filtered[filtered["Site"] == selected_site]
+    if query.strip() and not filtered.empty:
+        searchable = filtered[["No. Permohonan", "Deskripsi Material", "Kode Material SAP"]].astype(str).agg(" ".join, axis=1)
+        filtered = filtered[searchable.str.contains(query.strip(), case=False, regex=False, na=False)]
+    filtered = filtered.reset_index(drop=True)
 
-    st.markdown('<div class="bima-vgap-16"></div>', unsafe_allow_html=True)
-    with st.container(border=True, key="history_table_panel"):
-        st.markdown('<span class="bima-list-panel-marker"></span>', unsafe_allow_html=True)
-        section_heading("Daftar Riwayat Permohonan", f"{len(filtered)} permohonan ditemukan")
-        selected = render_history_table(filtered.reset_index(drop=True), "history_table")
-    if selected:
-        st.session_state["history_selected_request"] = selected
-    else:
-        st.session_state.pop("history_selected_request", None)
-    selected = st.session_state.get("history_selected_request", "")
-    if selected:
-        detail = request_service.get_scoped_request(selected, user)
+    pending_states = [STATUS_SUBMITTED, STATUS_PENDING_L1, STATUS_PENDING_L2, STATUS_PENDING_L3, STATUS_PENDING_L4, STATUS_REVISION]
+    st.caption("Ringkasan item sesuai filter yang dipilih.")
+    metrics = st.columns(4)
+    for column, label, value in zip(metrics, ["Total item", "Dalam proses", "Disetujui", "Ditolak"], [
+        len(filtered),
+        int(filtered["_status"].isin(pending_states).sum()),
+        int((filtered["_status"] == STATUS_APPROVED_FINAL).sum()),
+        int((filtered["_status"] == STATUS_REJECTED).sum()),
+    ]):
+        column.metric(label, value)
+
+    st.session_state.pop("history_selected_request", None)
+    if filtered.empty:
+        st.info("Belum ada item yang sesuai. Ubah pencarian, periode, atau filter status.")
+        return
+
+    view = filtered[columns].copy()
+    groups = {value: index for index, value in enumerate(view["No. Permohonan"].unique())}
+
+    def style_row(row):
+        background = "#FFFFFF" if groups[row["No. Permohonan"]] % 2 == 0 else "#F5F8FC"
+        styles = [f"background-color:{background};color:#24364B;" for _ in columns]
+        status = filtered.iloc[row.name]["_status"]
+        if status == STATUS_APPROVED_FINAL:
+            foreground, fill = "#116149", "#EAF7F0"
+        elif status == STATUS_REJECTED:
+            foreground, fill = "#A32929", "#FDEEEE"
+        elif status == STATUS_REVISION:
+            foreground, fill = "#805100", "#FFF4D6"
+        else:
+            foreground, fill = "#185C9B", "#EAF2FC"
+        styles[0] += "color:#175AA4;font-weight:600;"
+        styles[5] = f"background-color:{fill};color:{foreground};font-weight:600;"
+        if status == STATUS_APPROVED_FINAL:
+            color = "#805100" if row["Kode Material SAP"] == "Belum terbit" else "#116149"
+            styles[6] += f"color:{color};font-weight:600;"
+        return styles
+
+    identity = {
+        "user": text(user.get("username")),
+        "rows": list(zip(view["No. Permohonan"], view["Item"])),
+        "filters": [str(period), selected_status, selected_site, query.strip()],
+    }
+    fingerprint = hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()[:16]
+    with st.container(border=True, key="riwayat_tabel_v2"):
+        section_heading("Daftar Permohonan", f"{view['No. Permohonan'].nunique()} permohonan · {len(view)} item")
+        st.caption("Pilih kotak di kiri baris untuk melihat detail permohonan.")
+        event = st.dataframe(
+            view.style.apply(style_row, axis=1),
+            hide_index=True,
+            use_container_width=True,
+            height=min(560, max(100, (len(view) + 1) * 40 + 3)),
+            row_height=40,
+            column_config={
+                "No. Permohonan": st.column_config.TextColumn(pinned=True),
+                "Tanggal Pengajuan": st.column_config.DateColumn(format="DD/MM/YYYY"),
+                "Site": st.column_config.TextColumn(width="medium"),
+                "Item": st.column_config.TextColumn(width="small"),
+                "Deskripsi Material": st.column_config.TextColumn(width="large"),
+                "Tahap Persetujuan": st.column_config.TextColumn(width="medium"),
+                "Kode Material SAP": st.column_config.TextColumn(width="medium", help="Kode tersedia setelah persetujuan final. Pencatatan ke SAP diperiksa pada detail."),
+            },
+            key=f"riwayat_grid_v2_{fingerprint}",
+            on_select="rerun",
+            selection_mode="single-row",
+        )
+    rows = event.get("selection", {}).get("rows", [])
+    if rows and isinstance(rows[0], int) and 0 <= rows[0] < len(view):
+        selected = view.iloc[rows[0]]
+        request_id = selected["No. Permohonan"]
+        detail = request_service.get_scoped_request(request_id, user)
         if detail:
-            st.markdown('<div class="bima-vgap-16"></div>', unsafe_allow_html=True)
+            st.session_state["history_selected_request"] = request_id
             with st.container(border=True):
-                section_heading("Detail Permohonan", selected)
-                render_request_detail(detail, approval_service.get_history(selected))
-
-            rejected_items = detail.items[
-                detail.items["status"].map(canonical_status) == STATUS_REJECTED
-            ].copy() if "status" in detail.items.columns else pd.DataFrame()
-
-            if not rejected_items.empty:
-                st.markdown('<div class="bima-vgap-16"></div>', unsafe_allow_html=True)
-                with st.container(border=True):
-                    section_heading(
-                        "Item Rejected",
-                        "Item yang ditolak merupakan keputusan final pada workflow dan tidak dikembalikan ke Pemohon untuk pengajuan ulang.",
-                    )
-                    for _, rejected_row in rejected_items.iterrows():
-                        item_no = safe_text(rejected_row.get("item_no"))
-                        reason = safe_text(rejected_row.get("rejection_note")) or "Tidak ada catatan penolakan."
-                        r1, r2, r3 = st.columns([0.8, 2.4, 2.2], gap="small", vertical_alignment="center")
-                        with r1:
-                            st.markdown(f"**Item #{html.escape(item_no)}**")
-                        with r2:
-                            st.markdown(f"**{html.escape(safe_text(rejected_row.get('material_name')))}**")
-                            st.caption(f"{safe_text(rejected_row.get('brand'))} · {safe_text(rejected_row.get('part_number'))}")
-                        with r3:
-                            st.markdown(status_badge_html(STATUS_REJECTED), unsafe_allow_html=True)
-                            st.caption(f"Alasan: {reason}")
+                section_heading("Detail Permohonan", f"{request_id} · pilihan item {selected['Item']}")
+                st.caption("Rincian berikut memuat seluruh item dalam permohonan ini.")
+                if selected["Kode Material SAP"] == "Belum terbit":
+                    st.warning("Persetujuan sudah final. Penerbitan kode perlu ditindaklanjuti PIC Persediaan.")
+                render_request_detail(detail, approval_service.get_history(request_id))
 
 # ============================== pages_app/documents.py ==============================
 def _render_pdf_preview(pdf_data: bytes, filename: str) -> None:
