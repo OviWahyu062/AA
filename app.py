@@ -149,7 +149,7 @@ _materialize_embedded_assets()
 # ============================== config.py ==============================
 APP_NAME = "Sistem Master Material"
 COMPANY_NAME = "PT BIMA"
-SPREADSHEET_ID = "1HctNbWWRcv8--qzrjS6Bn7hYoNvZypwNaqB1tycvDQ8"
+SPREADSHEET_ID = "1AsIWdxbvHllWbPw2JbIOYOTinn3rIXhAUeMxwJH_bdA"
 TIMEZONE = "Asia/Jakarta"
 DATE_DISPLAY_FORMAT = "%d %B %Y"
 DATETIME_DISPLAY_FORMAT = "%d %B %Y %H:%M WIB"
