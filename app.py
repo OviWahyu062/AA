@@ -2167,6 +2167,37 @@ class RequestService:
         items: list[dict[str, Any]],
         user: dict[str, Any],
     ) -> str:
+        # Trust only the Area assigned to this login in Data Username + Password.
+        # Re-read the account at submission time: disabled UI controls alone
+        # are not an authorization boundary.
+        account_area = _requester_area_from_sheet(user, fresh=True)
+        if _area_key(payload.get("area", "")) != _area_key(account_area):
+            raise PermissionError(
+                "Area permohonan tidak sesuai dengan area akun pemohon. "
+                "Muat ulang formulir dan ajukan kembali."
+            )
+        # The selected Site must also belong to the account Area, regardless
+        # of what was submitted by the browser/session.
+        selected_site = _area_key(payload.get("site", ""))
+        allowed_site = next(
+            (site for site in SITES_BY_AREA.get(account_area, [])
+             if _area_key(site) == selected_site),
+            None,
+        )
+        if allowed_site is None:
+            raise PermissionError(
+                "Site tidak termasuk dalam area akun Anda. "
+                "Pilih Site yang tersedia untuk area tersebut."
+            )
+        official_site_code = allowed_site.split(" - ", 1)[0].strip()
+        if str(payload.get("site_code", "")).strip().casefold() != official_site_code.casefold():
+            raise PermissionError("Kode Site tidak sesuai dengan Site yang dipilih.")
+        payload = {
+            **payload,
+            "area": account_area,
+            "site": allowed_site,
+            "site_code": official_site_code,
+        }
         errors = validate_request_payload(payload, items)
         if errors:
             raise SheetsServiceError("\n".join(errors))
@@ -3350,14 +3381,28 @@ def complete_pending_inventory_classification(
         return chosen
 
 
+MATERIAL_CODE_SERIAL_WIDTH = 6
+MATERIAL_CODE_MAX_SERIAL = 10 ** MATERIAL_CODE_SERIAL_WIDTH - 1
+
+
+def format_material_code(prefix: str, number: int) -> str:
+    """Format Excel: prefix + nomor urut enam digit; 2994 -> 002994."""
+    number = int(number)
+    if number < 1 or number > MATERIAL_CODE_MAX_SERIAL:
+        raise ValueError(f"Nomor urut untuk {prefix} harus antara 1 dan {MATERIAL_CODE_MAX_SERIAL:,}.")
+    if not re.fullmatch(r"[A-Z]{2}-[0-9]{3}-", str(prefix or "")):
+        raise ValueError("Prefix kode material tidak sesuai ketentuan XX-000-.")
+    return f"{prefix}{number:0{MATERIAL_CODE_SERIAL_WIDTH}d}"
+
+
 def material_next_number(prefix: str, master: tuple, existing_codes: Iterable[Any]) -> int:
     last = max(master[2][prefix][0], CODE_SEQUENCE_SEED.get(prefix, 0))
     for value in existing_codes:
         code = str(value or "").strip().upper()
         if code.startswith(prefix) and code[len(prefix):].isdigit():
             last = max(last, int(code[len(prefix):]))
-    if last >= 99999:
-        raise ValueError(f"Nomor urut 5 digit untuk {prefix} sudah habis. Hubungi admin.")
+    if last >= MATERIAL_CODE_MAX_SERIAL:
+        raise ValueError(f"Nomor urut 6 digit untuk {prefix} sudah mencapai 999999. Hubungi admin.")
     return last + 1
 
 def _batch_sheet_values(names: list[str], header_only: set[str] | None = None) -> list[list[list[Any]]]:
@@ -3470,7 +3515,7 @@ def commit_material_final(request_id: str, item_no: Any, user: dict, classificat
             other_record = {normalize_header(h): other[i] if i < len(other) else "" for i,h in enumerate(values[0])}
             other_code = material_code_value(cell(other, "Kode Material SAP")).upper()
             if other_code and historical_material_identity(other_record) == identity:
-                if not re.fullmatch(re.escape(prefix) + r"[0-9]{5,6}", other_code):
+                if not re.fullmatch(re.escape(prefix) + r"[0-9]{6}", other_code):
                     raise ValueError("Material identik sudah memiliki prefix berbeda; verifikasi klasifikasi.")
                 matches_local[other_code] = cell(other, "Status Input SAP") or "Belum Diinput"
         if len(matches_local) > 1:
@@ -3478,14 +3523,14 @@ def commit_material_final(request_id: str, item_no: Any, user: dict, classificat
         if matches_local:
             verified_existing_code, linked_local_status = next(iter(matches_local.items()))
     if verified_existing_code:
-        if not historical or not re.fullmatch(re.escape(prefix) + r"[0-9]{5,6}", verified_existing_code):
-            raise ValueError(f"Kode SAP existing harus sesuai prefix {prefix} dan memiliki 5/6 digit nomor urut.")
+        if not historical or not re.fullmatch(re.escape(prefix) + r"[0-9]{6}", verified_existing_code):
+            raise ValueError(f"Kode SAP existing harus sesuai prefix {prefix} dan memiliki tepat 6 digit nomor urut.")
         code = verified_existing_code
         number = int(code[len(prefix):])
         if number <= 0:
             raise ValueError("Nomor urut kode existing harus lebih besar dari nol.")
-        # Treat zero-padded five/six-digit representations as the same sequence
-        # for conflict detection, but preserve the actual verified SAP spelling.
+        # For a verified SAP code, preserve its exact six-digit spelling;
+        # numeric comparison still prevents collisions with older 5-digit entries.
         expected_desc = _raw_description_part(updates.get("material_description_final", "")).strip().casefold()
         for other_no, other in enumerate(values[1:], 2):
             if other_no == row_no:
@@ -3500,7 +3545,7 @@ def commit_material_final(request_id: str, item_no: Any, user: dict, classificat
                 raise ValueError(f"Kode/nomor {code} sudah tercatat untuk item lain yang tidak cocok. Periksa master SAP.")
     else:
         number = material_next_number(prefix, master, (cell(r, "Kode Material SAP") for r in values[1:]))
-        code = f"{prefix}{number:05d}"
+        code = format_material_code(prefix, number)
         if historical:
             expected_desc = _raw_description_part(updates.get("material_description_final", "")).strip().casefold()
             for other_no, other in enumerate(values[1:], 2):
@@ -3721,6 +3766,148 @@ def render_final_code_sync(user: dict, request_service: RequestService) -> None:
         _cached_material_code_master.clear()
         st.rerun()
 
+
+
+def _legacy_automatic_codes(values: list[list[Any]]) -> list[dict]:
+    """Find app-issued five-digit codes that have not yet been entered in SAP.
+
+    This is deliberately restrictive: externally verified or already-SAP-entered
+    codes must not be rewritten by a formatting migration.
+    """
+    if not values:
+        return []
+    lookup = _header_lookup(values[0])
+    required = ["request_id", "item_no", "status", "Kode Material SAP", "PIC Input SAP",
+                "Status Input SAP", "material_code_prefix", "material_code_sequence"]
+    if any(normalize_header(field) not in lookup for field in required):
+        raise SheetsServiceError("Kolom penomoran material belum lengkap. Periksa header Data Permohonan.")
+
+    def get(row, field):
+        i = lookup[normalize_header(field)] - 1
+        return row[i] if i < len(row) else ""
+
+    all_codes = [material_code_value(get(row, "Kode Material SAP")).strip().upper()
+                 for row in values[1:]]
+    candidates = []
+    for row_no, row in enumerate(values[1:], 2):
+        code = material_code_value(get(row, "Kode Material SAP")).strip().upper()
+        match = re.fullmatch(r"([A-Z]{2}-[0-9]{3}-)([0-9]{5})", code)
+        if not match:
+            continue
+        prefix, digits = match.groups()
+        number = int(digits)
+        if not number or canonical_status(get(row, "status")) != STATUS_APPROVED_FINAL:
+            continue
+        if not str(get(row, "PIC Input SAP") or "").strip().upper().startswith("AUTO /"):
+            continue
+        if str(get(row, "Status Input SAP") or "").strip().casefold() != "belum diinput":
+            continue
+        if str(get(row, "material_code_prefix") or "").strip().upper() != prefix:
+            continue
+        try:
+            if int(get(row, "material_code_sequence")) != number:
+                continue
+        except (TypeError, ValueError):
+            continue
+        new_code = format_material_code(prefix, number)
+        # An equal sequence must never be associated with a different code.
+        if new_code in all_codes:
+            continue
+        # A repeated old code may represent an intentional reuse; do not
+        # alter either record without a separate duplicate-material review.
+        if all_codes.count(code) != 1:
+            continue
+        candidates.append({
+            "row_no": row_no,
+            "request_id": str(get(row, "request_id") or "").strip(),
+            "item_no": str(get(row, "item_no") or "").strip(),
+            "old_code": code,
+            "new_code": new_code,
+        })
+    return candidates
+
+
+def correct_legacy_automatic_code_format(user: dict, expected: list[dict]) -> int:
+    """An explicit, audited L3 action; no SAP-entered codes and no counters change."""
+    with _MATERIAL_CODE_LOCK:
+        account = get_user(str(user.get("username", "")), fresh=True)
+        if not account or normalize_role(account.get("role", "")) != ROLE_L3:
+            raise PermissionError("Koreksi format kode otomatis hanya untuk PIC Persediaan (L3).")
+        ensure_sheet_columns(SHEET_REQUESTS, REQUEST_HEADERS)
+        ensure_sheet_columns(SHEET_AUDIT, AUDIT_HEADERS)
+        values, audit = _batch_sheet_values([SHEET_REQUESTS, SHEET_AUDIT], {SHEET_AUDIT})
+        if not audit:
+            raise SheetsServiceError("Header Audit Log belum tersedia.")
+        candidates = _legacy_automatic_codes(values)
+        expected_keys = sorted((e["request_id"], e["item_no"], e["old_code"], e["new_code"]) for e in expected)
+        current_keys = sorted((e["request_id"], e["item_no"], e["old_code"], e["new_code"]) for e in candidates)
+        if expected_keys != current_keys:
+            raise ValueError("Data kode berubah sejak pratinjau. Muat ulang sebelum melakukan koreksi.")
+        if not candidates:
+            return 0
+        source = get_worksheet(SHEET_REQUESTS)
+        audit_ws = get_worksheet(SHEET_AUDIT)
+        lookup = _header_lookup(values[0])
+        code_col = lookup[normalize_header("Kode Material SAP")]
+        updates = []
+        for item in candidates:
+            updates.append(_cell_update(source.id, item["row_no"], code_col, item["new_code"]))
+            activity = {
+                "timestamp": iso_now(), "username": account.get("username", ""), "role": ROLE_L3,
+                "activity": "MATERIAL_CODE_FORMAT_CORRECTED",
+                "request_id": item["request_id"],
+                "description": f"Item {item['item_no']}: format kode otomatis {item['old_code']} -> {item['new_code']} (nomor urut tetap; belum input SAP).",
+            }
+            norm = {normalize_header(k): v for k, v in activity.items()}
+            updates.append({"appendCells": {
+                "sheetId": audit_ws.id,
+                "rows": [{"values": [{"userEnteredValue": {"stringValue": str(norm.get(normalize_header(h), ""))}}
+                                     for h in audit[0]]}],
+                "fields": "userEnteredValue",
+            }})
+        try:
+            get_spreadsheet().batch_update({"requests": updates})
+        except Exception as exc:
+            raise SheetsServiceError("Koreksi belum terkonfirmasi. Muat ulang dan cek Data Permohonan sebelum mencoba lagi.") from exc
+        finally:
+            for name in (SHEET_REQUESTS, SHEET_AUDIT, SHEET_SAP_READY, SHEET_CODE_MASTER):
+                clear_data_cache(name)
+            _cached_material_code_master.clear()
+        return len(candidates)
+
+
+def render_legacy_automatic_code_format(user: dict, service: RequestService) -> None:
+    """Manual one-time migration only for eligible, unposted, app-generated codes."""
+    if normalize_role(user.get("role", "")) != ROLE_L3:
+        return
+    with st.expander("Koreksi format kode lama menjadi 6 digit", expanded=False):
+        st.caption("Hanya kode otomatis lima digit pada item Approved Final yang berstatus Belum Diinput ke SAP. "
+                   "Nomor urut dan prefix tetap; kode yang sudah diinput ke SAP tidak diubah.")
+        try:
+            source = service.get_items_df()
+            if source.empty:
+                st.info("Belum ada data permohonan.")
+                return
+            # A fresh preview avoids acting on stale cached item totals.
+            values, = _batch_sheet_values([SHEET_REQUESTS])
+            candidates = _legacy_automatic_codes(values)
+            if not candidates:
+                st.success("Tidak ada kode otomatis lima digit yang memenuhi syarat koreksi.")
+                return
+            preview = pd.DataFrame([{
+                "No. Permohonan": c["request_id"], "Item": c["item_no"],
+                "Kode Sekarang": c["old_code"], "Setelah Koreksi": c["new_code"],
+            } for c in candidates])
+            st.dataframe(preview, use_container_width=True, hide_index=True)
+            verified = st.checkbox("Saya memastikan kode-kode di atas belum pernah digunakan atau diinput ke master SAP.",
+                                   key="confirm_code_six_digit_migration")
+            if st.button("Simpan koreksi format 6 digit", type="primary", disabled=not verified,
+                         key="correct_legacy_code_6_digit"):
+                corrected = correct_legacy_automatic_code_format(user, candidates)
+                st.session_state["corrected_code_six_digit_count"] = corrected
+                st.rerun()
+        except Exception as exc:
+            st.error(f"Pemeriksaan/koreksi format kode belum berhasil: {exc}")
 
 def issue_historical_material_codes_batch(selected: list[dict], user: dict, reuse: bool = False) -> list[dict]:
     with _MATERIAL_CODE_LOCK:
@@ -6798,6 +6985,25 @@ SITES_BY_AREA = {'Area 1': ['5H01 - Site TPK Belawan Domestik',
             '5K20 - BIMA Site Toli-toli',
             '5K21 - BIMA Site Fak-Fak']}
 
+def _requester_area_from_sheet(user: dict[str, Any], *, fresh: bool = False) -> str:
+    """Return the sole Area the requesting account is allowed to use.
+
+    Area is read from the authenticated account in the Users sheet; it is
+    not taken from a form widget or an unverified session-state field.
+    """
+    account = _trusted_area_user(user, fresh=fresh)
+    if normalize_role(str(account.get("role", ""))) != ROLE_USER:
+        raise PermissionError("Hanya akun Pemohon yang dapat membuat permohonan.")
+    account_area = _area_key(account.get("area", ""))
+    for area in AREA_OPTIONS:
+        if _area_key(area) == account_area:
+            return area
+    raise SheetsServiceError(
+        "Area akun Pemohon belum diatur atau tidak sesuai daftar Area 1-4 "
+        "pada tab Data Username + Password. Hubungi administrator."
+    )
+
+
 PROFIT_CENTERS_BY_AREA = {'Area 1': ['53100 - Area 1',
             '53101 - Site TPK Belawan Domestik',
             '53102 - Site TPK Perawang',
@@ -7085,10 +7291,23 @@ def render_request_form_page(user: dict, request_service: RequestService, approv
     if st.session_state.pop("request_success_message", ""):
         st.success(st.session_state["last_success_text"] if "last_success_text" in st.session_state else "Permintaan berhasil dikirim.")
 
-    page_heading("Form Permintaan Material", "Ajukan pembuatan master material atas nama Site yang dipilih")
+    try:
+        area = _requester_area_from_sheet(user)
+    except (PermissionError, SheetsServiceError) as exc:
+        st.error(str(exc))
+        return
+
+    # A browser session may outlive a login or an administrative change of Area.
+    # Clear any previously selected Site when the account's Area changes.
+    if st.session_state.get("req_site_account_area") != area:
+        st.session_state.pop("req_site", None)
+        st.session_state["req_site_account_area"] = area
+    st.session_state.pop("req_area", None)  # Old editable Area widget state.
+
+    page_heading("Form Permintaan Material", "Ajukan pembuatan master material untuk Site di area akun Anda")
     page_intro_banner(
         "Cara mengajukan material",
-        "1. Pilih area dan site. 2. Lengkapi spesifikasi material. "
+        "1. Periksa area akun dan pilih site. 2. Lengkapi spesifikasi material. "
         "3. Isi atribut SAP. 4. Kirim permintaan. "
         "Setiap item akan diperiksa berurutan mulai dari PIC Area (L1).",
     )
@@ -7120,21 +7339,19 @@ def render_request_form_page(user: dict, request_service: RequestService, approv
                 key="req_tanggal",
             )
         with c3:
-            area = st.selectbox(
+            st.text_input(
                 "Area *",
-                AREA_OPTIONS,
-                index=None,
-                placeholder="-- Pilih Area --",
-                key="req_area",
+                value=area,
+                disabled=True,
+                help="Otomatis mengikuti kolom Area pada akun login di Data Username + Password.",
             )
         with c4:
-            site_options = SITES_BY_AREA.get(area, []) if area else []
+            site_options = SITES_BY_AREA.get(area, [])
             site = st.selectbox(
                 "Site *",
                 site_options,
                 index=None,
-                placeholder="-- Pilih Site --" if area else "-- Pilih Area terlebih dahulu --",
-                disabled=not bool(area),
+                placeholder="-- Pilih Site --",
                 key="req_site",
             )
 
@@ -7445,6 +7662,9 @@ def _reset_request_widgets() -> None:
         "req_storage_location",
         "req_valuation_class",
         "req_document_url",
+        "req_site",
+        "req_site_account_area",
+        "req_area",
         "request_form_selected",
     }
     for key in list(st.session_state.keys()):
@@ -10246,6 +10466,11 @@ def _render_app() -> None:
     approval_slot = st.container(key="approval_workspace") if current_page == PAGE_APPROVAL else None
     render_final_code_sync(user, request_service)
     if normalize_role(user.get("role", "")) == ROLE_L3:
+        if st.session_state.get("corrected_code_six_digit_count") is not None:
+            count = st.session_state.pop("corrected_code_six_digit_count")
+            st.success(f"{count} kode otomatis berhasil disesuaikan menjadi 6 digit. Nomor urut tidak berubah.")
+        if current_page == PAGE_APPROVAL:
+            render_legacy_automatic_code_format(user, request_service)
         outcomes = st.session_state.pop("batch_material_outcomes_v2", [])
         if outcomes:
             st.dataframe(pd.DataFrame(outcomes), hide_index=True, use_container_width=True)
