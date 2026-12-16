@@ -392,14 +392,38 @@ def final_material_description(row: Any) -> str:
     return _raw_description_part(row.get("material_description_final", "")) or latest_material_description(row)
 
 
+def current_valuation_class(row: Any) -> str:
+    """Latest accepted valuation class; the existing SAP READY column uses it."""
+    return _description_part(row.get("valuation_class", ""))
+
+
+def original_valuation_class(row: Any) -> str:
+    """Keep the requester's initial choice, including for pre-migration rows."""
+    return (_description_part(row.get("valuation_class_original", ""))
+            or current_valuation_class(row))
+
+
+def final_valuation_class(row: Any) -> str:
+    if canonical_status(row.get("status", "")) != STATUS_APPROVED_FINAL:
+        return ""
+    return (_description_part(row.get("valuation_class_final", ""))
+            or current_valuation_class(row))
+
+
 def material_description_errors(description: Any) -> list[str]:
     # Spaces within a component are allowed; whitespace adjacent to a semicolon is not.
     value = _raw_description_part(description)
     errors: list[str] = []
     if re.search(r"\s;|;\s", value):
         errors.append("Tidak boleh ada spasi sebelum atau sesudah titik koma (;). Spasi di dalam setiap bagian diperbolehkan.")
-    if value.count(";") != 2 or any(not part.strip() for part in value.split(";")):
-        errors.append("Format wajib BRAND;NAMA BARANG;PART NUMBER (dipisahkan tepat dua titik koma).")
+    # Brand and Nama Barang are followed by one or more Part Number segments.
+    # Example: SKF;BALL BEARING;6205;2RS;C3 (5 segments in total).
+    # Each segment must contain text; consecutive/leading/trailing semicolons are invalid.
+    if value.count(";") < 2 or any(not part.strip() for part in value.split(";")):
+        errors.append(
+            "Format wajib BRAND;NAMA BARANG;PART NUMBER. "
+            "Part Number boleh memiliki titik koma tambahan, tetapi setiap bagian harus terisi."
+        )
     character_count = len(value)
     if character_count > DESCRIPTION_MAX_LENGTH:
         errors.append(
@@ -408,6 +432,16 @@ def material_description_errors(description: Any) -> list[str]:
         )
     if not value:
         errors.append("Deskripsi material tidak boleh kosong.")
+    return errors
+
+
+def material_input_errors(brand: Any, material_name: Any, part_number: Any) -> list[str]:
+    """Only Part Number may introduce extra semicolon-separated segments."""
+    errors: list[str] = []
+    if ";" in _raw_description_part(brand):
+        errors.append("Merk / Brand tidak boleh menggunakan titik koma (;).")
+    if ";" in _raw_description_part(material_name):
+        errors.append("Nama Barang tidak boleh menggunakan titik koma (;).")
     return errors
 
 
@@ -907,6 +941,10 @@ REQUEST_HEADERS = [
     "PIC Input SAP",
     "Waktu Input Kode SAP",
     "Status Input SAP",
+    "valuation_class_original",
+    "valuation_class_final",
+    "last_valuation_recommended_level",
+    "last_valuation_recommended_by",
 ]
 
 APPROVAL_HEADERS = [
@@ -926,6 +964,9 @@ APPROVAL_HEADERS = [
     "to_status",
     "material_description_before",
     "material_description_after",
+    "valuation_class_before",
+    "recommended_valuation_class",
+    "valuation_class_after",
 ]
 
 DOCUMENT_HEADERS = [
@@ -1039,6 +1080,8 @@ def validate_request_payload(payload: dict, items: list[dict]) -> list[str]:
         }.items():
             if not required(item.get(field)):
                 errors.append(f"Item {idx}: {label} wajib diisi.")
+        for problem in material_input_errors(item.get("brand"), item.get("material_name"), item.get("part_number")):
+            errors.append(f"Item {idx}: {problem}")
         if all(required(item.get(field)) for field in ("brand", "material_name", "part_number")):
             # Validate raw components even if a caller provides a stored description.
             description = submitted_material_description({k: item.get(k, "") for k in ("brand", "material_name", "part_number")})
@@ -1910,6 +1953,10 @@ REQUEST_COLUMNS = [
     "material_code_prefix",
     "material_code_sequence",
     "previous_draft_sap_code",
+    "valuation_class_original",
+    "valuation_class_final",
+    "last_valuation_recommended_level",
+    "last_valuation_recommended_by",
 ]
 
 
@@ -2028,9 +2075,13 @@ class RequestService:
                         df.at[idx, "last_recommended_by"] = legacy[2]
                 df.at[idx, "material_description_original"] = orig
                 df.at[idx, "material_description_current"] = current
+                if not _description_part(row.get("valuation_class_original")):
+                    df.at[idx, "valuation_class_original"] = current_valuation_class(row)
                 if canonical_status(row.get("status")) == STATUS_APPROVED_FINAL:
                     df.at[idx, "material_description_final"] = (
                         _raw_description_part(row.get("material_description_final")) or current)
+                    if not _description_part(row.get("valuation_class_final")):
+                        df.at[idx, "valuation_class_final"] = current_valuation_class(row)
         return df
 
     def get_request_headers_df(self, fresh: bool = False, items: pd.DataFrame | None = None) -> pd.DataFrame:
@@ -2226,6 +2277,10 @@ class RequestService:
             "profit_center": payload.get("profit_center", ""),
             "storage_location": payload.get("storage_location", ""),
             "valuation_class": payload.get("valuation_class", ""),
+            "valuation_class_original": payload.get("valuation_class", ""),
+            "valuation_class_final": "",
+            "last_valuation_recommended_level": "",
+            "last_valuation_recommended_by": "",
             "document_url": payload.get("document_url", ""),
             # Retain the historical column; new requests do not upload images.
             "image_url": "",
@@ -2510,8 +2565,8 @@ SAP_REQUIRED_FIELDS = [
 _SAP_SETUP_LOCK = threading.Lock()
 
 
-def sap_ready_formula(headers: list[str], separator: str = ",", *, enforce_length: bool = True, enforce_no_spaces: bool = True, require_code: bool = True, legacy_no_spaces: bool = False, show_incomplete: bool = True, restore_components: bool = True) -> str:
-    """A single spill formula projects approved rows from the source of truth."""
+def sap_ready_formula(headers: list[str], separator: str = ",", *, enforce_length: bool = True, enforce_no_spaces: bool = True, require_code: bool = True, legacy_no_spaces: bool = False, show_incomplete: bool = True, restore_components: bool = True, legacy_exact_two: bool = False) -> str:
+    """Project approved rows; legacy_exact_two recognizes an older app formula."""
     lookup = _header_lookup(headers)
     def col(field: str) -> str:
         number = lookup.get(normalize_header(field))
@@ -2551,15 +2606,28 @@ def sap_ready_formula(headers: list[str], separator: str = ",", *, enforce_lengt
     ok = fn("IF", nonempty, '"ok"', '""')
     missing = [fn("LEN", fn("TRIM", as_text(field))) + '=0' for field, _ in SAP_REQUIRED_FIELDS]
     invalid = fn("LEN", final) + '>40'
-    bad_format = fn("IF", fn("REGEXMATCH", final, r'"^[^;]*[^;\s][^;]*;[^;]*[^;\s][^;]*;[^;]*[^;\s][^;]*$"'), '0', '1')
+    # Regular expressions also validate SAP READY against the relaxed Part Number
+    # format. Only the Part Number field can add extra ; separated components.
     # RE2 whitespace set includes ordinary, control and Unicode whitespace.
-    # Python str.isspace()/re whitespace equivalents for RE2.
     ws_chars = r"\s\x{000B}\x{001C}-\x{001F}\x{0085}\x{00A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}"
     non_boundary = "[^;" + ws_chars + "]"
-    boundary_pattern = ("^[^;]*" + non_boundary + ";" + non_boundary
-                        + "([^;]*" + non_boundary + ")?;" + non_boundary + "[^;]*$")
+    if legacy_exact_two:
+        bad_pattern = r"^[^;]*[^;\s][^;]*;[^;]*[^;\s][^;]*;[^;]*[^;\s][^;]*$"
+        boundary_pattern = ("^[^;]*" + non_boundary + ";" + non_boundary
+                            + "([^;]*" + non_boundary + ")?;" + non_boundary + "[^;]*$")
+        no_space_pattern = r"^[^;\s\x{000B}\x{001C}-\x{001F}\x{0085}\x{00A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}]+;[^;\s\x{000B}\x{001C}-\x{001F}\x{0085}\x{00A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}]+;[^;\s\x{000B}\x{001C}-\x{001F}\x{0085}\x{00A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}]+$"
+    else:
+        bad_pattern = r"^[^;]*[^;\s][^;]*;[^;]*[^;\s][^;]*;[^;]*[^;\s][^;]*(?:;[^;]*[^;\s][^;]*)*$"
+        middle = non_boundary + "(?:[^;]*" + non_boundary + ")?"
+        # At least three segments (brand, name, part number), unlimited additional
+        # Part Number segments, and no whitespace directly adjacent to ;.
+        boundary_pattern = ("^[^;]*" + non_boundary + ";" + middle
+                            + "(?:;" + middle + ")*;" + non_boundary + "[^;]*$")
+        no_space_piece = "[^;" + ws_chars + "]+"
+        no_space_pattern = "^" + no_space_piece + ";" + no_space_piece + ";" + no_space_piece + "(?:;" + no_space_piece + ")*$"
+    bad_format = fn("IF", fn("REGEXMATCH", final, '"' + bad_pattern + '"'), '0', '1')
     if legacy_no_spaces:
-        no_space_format = fn("REGEXMATCH", final, r'"^[^;\s\x{000B}\x{001C}-\x{001F}\x{0085}\x{00A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}]+;[^;\s\x{000B}\x{001C}-\x{001F}\x{0085}\x{00A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}]+;[^;\s\x{000B}\x{001C}-\x{001F}\x{0085}\x{00A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}]+$"')
+        no_space_format = fn("REGEXMATCH", final, '"' + no_space_pattern + '"')
     else:
         no_space_format = fn("REGEXMATCH", final, '"' + boundary_pattern + '"')
     if enforce_no_spaces:
@@ -2629,6 +2697,21 @@ def ensure_sap_ready_sheet() -> None:
                                      for sep in (separator, alternate) for length in (False, True)
                                      for no_spaces in (False, True) for code in (False, True) for legacy in (False, True)}
                 previous_formulas |= {sap_ready_formula(headers, sep, restore_components=False).replace(" ", "") for sep in (separator, alternate)}
+                # Recognize the earlier application-managed formula with exactly two
+                # separators, so the upgrade does not reject SAP READY as manual.
+                previous_formulas |= {sap_ready_formula(
+                    headers, sep, enforce_length=length, enforce_no_spaces=no_spaces,
+                    require_code=code, legacy_no_spaces=legacy,
+                    show_incomplete=incomplete, restore_components=restore,
+                    legacy_exact_two=True
+                ).replace(" ", "")
+                    for sep in (separator, alternate)
+                    for length in (False, True)
+                    for no_spaces in (False, True)
+                    for code in (False, True)
+                    for legacy in (False, True)
+                    for incomplete in (False, True)
+                    for restore in (False, True)}
                 if old_formula not in current_formulas | previous_formulas:
                     raise SheetsServiceError("Formula SAP READY telah diubah; sistem tidak menimpa data manual. Periksa A2.")
                 if ws.row_count < source.row_count:
@@ -3381,18 +3464,39 @@ def complete_pending_inventory_classification(
         return chosen
 
 
+# Padanan langsung rumus IFS pada kolom AH template Excel:
+# =IFS(AG<10;"00000"&AG;AG<100;"0000"&AG;AG<1000;"000"&AG;
+#      AG<10000;"00"&AG;AG<100000;"0"&AG;AG<1000000;AG)
+# Nilai AG adalah nomor berikutnya (bukan angka lima/enam digit lain).
 MATERIAL_CODE_SERIAL_WIDTH = 6
-MATERIAL_CODE_MAX_SERIAL = 10 ** MATERIAL_CODE_SERIAL_WIDTH - 1
+MATERIAL_CODE_MAX_SERIAL = 999_999
+
+
+def format_excel_material_sequence(number: int) -> str:
+    """Meniru persis pemilihan padding pada rumus IFS Excel pengguna."""
+    number = int(number)
+    if number < 1 or number > MATERIAL_CODE_MAX_SERIAL:
+        raise ValueError(
+            f"Nomor urut harus antara 1 dan {MATERIAL_CODE_MAX_SERIAL:,} sesuai rumus Excel."
+        )
+    if number < 10:
+        return "00000" + str(number)
+    if number < 100:
+        return "0000" + str(number)
+    if number < 1_000:
+        return "000" + str(number)
+    if number < 10_000:
+        return "00" + str(number)
+    if number < 100_000:
+        return "0" + str(number)
+    return str(number)
 
 
 def format_material_code(prefix: str, number: int) -> str:
-    """Format Excel: prefix + nomor urut enam digit; 2994 -> 002994."""
-    number = int(number)
-    if number < 1 or number > MATERIAL_CODE_MAX_SERIAL:
-        raise ValueError(f"Nomor urut untuk {prefix} harus antara 1 dan {MATERIAL_CODE_MAX_SERIAL:,}.")
+    """Gabungkan prefix klasifikasi/subkategori dan nomor dari rumus Excel."""
     if not re.fullmatch(r"[A-Z]{2}-[0-9]{3}-", str(prefix or "")):
         raise ValueError("Prefix kode material tidak sesuai ketentuan XX-000-.")
-    return f"{prefix}{number:0{MATERIAL_CODE_SERIAL_WIDTH}d}"
+    return str(prefix) + format_excel_material_sequence(number)
 
 
 def material_next_number(prefix: str, master: tuple, existing_codes: Iterable[Any]) -> int:
@@ -3402,7 +3506,7 @@ def material_next_number(prefix: str, master: tuple, existing_codes: Iterable[An
         if code.startswith(prefix) and code[len(prefix):].isdigit():
             last = max(last, int(code[len(prefix):]))
     if last >= MATERIAL_CODE_MAX_SERIAL:
-        raise ValueError(f"Nomor urut 6 digit untuk {prefix} sudah mencapai 999999. Hubungi admin.")
+        raise ValueError(f"Nomor urut untuk {prefix} telah mencapai batas rumus Excel (999999). Hubungi admin.")
     return last + 1
 
 def _batch_sheet_values(names: list[str], header_only: set[str] | None = None) -> list[list[list[Any]]]:
@@ -3425,6 +3529,31 @@ def read_material_code_master(fresh: bool = False) -> tuple:
         return code_master_with_live_category(*_batch_sheet_values([SHEET_CODE_MASTER, SHEET_CATEGORY]))
     return _cached_material_code_master()
 
+
+
+def preview_next_material_code(group: Any, classification: str) -> tuple[str, str, str]:
+    """Read-only code estimate for PIC Persediaan (L3); allocation remains at L4.
+
+    Read the same live source sheets and use the same sequence function as final
+    approval. This does NOT reserve a number or write anything to Google Sheets.
+    """
+    request_rows, sequence_rows, category_rows = _batch_sheet_values(
+        [SHEET_REQUESTS, SHEET_CODE_MASTER, SHEET_CATEGORY]
+    )
+    if not request_rows or not request_rows[0]:
+        raise SheetsServiceError("Header Data Permohonan belum tersedia untuk menghitung pratinjau kode.")
+    master = code_master_with_live_category(sequence_rows, category_rows)
+    sub, prefix = resolve_material_prefix(group, classification, master)
+    columns = _header_lookup(request_rows[0])
+    code_column = columns.get(normalize_header("Kode Material SAP"))
+    if not code_column:
+        raise SheetsServiceError("Kolom Kode Material SAP belum tersedia pada Data Permohonan.")
+    existing_codes = (
+        row[code_column - 1] if len(row) >= code_column else ""
+        for row in request_rows[1:]
+    )
+    number = material_next_number(prefix, master, existing_codes)
+    return sub, prefix, format_material_code(prefix, number)
 
 def _historical_batch_context() -> dict:
     names = [SHEET_REQUESTS, SHEET_CODE_MASTER, SHEET_CATEGORY, SHEET_AUDIT]
@@ -3524,13 +3653,13 @@ def commit_material_final(request_id: str, item_no: Any, user: dict, classificat
             verified_existing_code, linked_local_status = next(iter(matches_local.items()))
     if verified_existing_code:
         if not historical or not re.fullmatch(re.escape(prefix) + r"[0-9]{6}", verified_existing_code):
-            raise ValueError(f"Kode SAP existing harus sesuai prefix {prefix} dan memiliki tepat 6 digit nomor urut.")
+            raise ValueError(f"Kode SAP existing harus sesuai prefix {prefix} dan format nomor pada rumus Excel.")
         code = verified_existing_code
         number = int(code[len(prefix):])
         if number <= 0:
             raise ValueError("Nomor urut kode existing harus lebih besar dari nol.")
         # For a verified SAP code, preserve its exact six-digit spelling;
-        # numeric comparison still prevents collisions with older 5-digit entries.
+        # numeric comparison still prevents collisions with old non-padded entries.
         expected_desc = _raw_description_part(updates.get("material_description_final", "")).strip().casefold()
         for other_no, other in enumerate(values[1:], 2):
             if other_no == row_no:
@@ -3769,7 +3898,7 @@ def render_final_code_sync(user: dict, request_service: RequestService) -> None:
 
 
 def _legacy_automatic_codes(values: list[list[Any]]) -> list[dict]:
-    """Find app-issued five-digit codes that have not yet been entered in SAP.
+    """Find old app-issued 5-character serials whose Excel output has not been applied.
 
     This is deliberately restrictive: externally verified or already-SAP-entered
     codes must not be rewritten by a formatting migration.
@@ -3880,7 +4009,7 @@ def render_legacy_automatic_code_format(user: dict, service: RequestService) -> 
     """Manual one-time migration only for eligible, unposted, app-generated codes."""
     if normalize_role(user.get("role", "")) != ROLE_L3:
         return
-    with st.expander("Koreksi format kode lama menjadi 6 digit", expanded=False):
+    with st.expander("Koreksi format kode lama sesuai rumus Excel", expanded=False):
         st.caption("Hanya kode otomatis lima digit pada item Approved Final yang berstatus Belum Diinput ke SAP. "
                    "Nomor urut dan prefix tetap; kode yang sudah diinput ke SAP tidak diubah.")
         try:
@@ -3901,7 +4030,7 @@ def render_legacy_automatic_code_format(user: dict, service: RequestService) -> 
             st.dataframe(preview, use_container_width=True, hide_index=True)
             verified = st.checkbox("Saya memastikan kode-kode di atas belum pernah digunakan atau diinput ke master SAP.",
                                    key="confirm_code_six_digit_migration")
-            if st.button("Simpan koreksi format 6 digit", type="primary", disabled=not verified,
+            if st.button("Simpan koreksi sesuai rumus Excel", type="primary", disabled=not verified,
                          key="correct_legacy_code_6_digit"):
                 corrected = correct_legacy_automatic_code_format(user, candidates)
                 st.session_state["corrected_code_six_digit_count"] = corrected
@@ -4217,21 +4346,38 @@ class ApprovalService:
         item_no: Any | None = None,
         recommended_material_name: str = "",
         inventory_classification: str = "",
+        recommended_valuation_class: str = "",
     ) -> str:
         item, role, current_status, resolved_item_no = self._authorize_item_action(request_id, item_no, user)
+        # Add audit columns once for all approver roles. This is crucial for
+        # older spreadsheets where L2 is the first role to modify the class.
+        ensure_sheet_columns(SHEET_REQUESTS, REQUEST_HEADERS)
+        # Only L2 / L3 may revise the applicant's Valuation Class. A forged
+        # recommendation sent by L1 / L4 is always rejected server-side.
+        current_valuation = current_valuation_class(item)
+        original_valuation = original_valuation_class(item)
+        proposed_valuation = _description_part(recommended_valuation_class)
+        if proposed_valuation and role not in {ROLE_L2, ROLE_L3}:
+            raise PermissionError("Perubahan Valuation Class hanya diizinkan pada approval L2 dan L3.")
+        if role in {ROLE_L2, ROLE_L3}:
+            selected_valuation = proposed_valuation or current_valuation
+            if selected_valuation not in VALUATION_CLASS_OPTIONS:
+                raise ValueError("Pilih Valuation Class yang valid sebelum menyetujui item.")
+            changed_valuation = selected_valuation != current_valuation
+        else:
+            selected_valuation = current_valuation
+            changed_valuation = False
         classification, sub, prefix = "", "", ""
         if role == ROLE_L3:
             account = get_user(str(user.get("username", "")), fresh=True)
             if not account or normalize_role(account.get("role", "")) != ROLE_L3:
                 raise PermissionError("Pengisian Inventory Classification hanya untuk PIC Persediaan (L3).")
-            ensure_sheet_columns(SHEET_REQUESTS, REQUEST_HEADERS)
             master = read_material_code_master(fresh=True)
             classification = canonical_material_classification(
                 inventory_classification or item.get("inventory_classification", ""), master[1]
             )
             sub, prefix = resolve_material_prefix(item.get("material_group"), classification, master)
         elif role == ROLE_L4:
-            ensure_sheet_columns(SHEET_REQUESTS, REQUEST_HEADERS)
             classification, sub, prefix = resolve_saved_material_mapping(
                 item, read_material_code_master(fresh=True), inventory_classification
             )
@@ -4279,6 +4425,9 @@ class ApprovalService:
                 "recommended_material_name": recommendation,
                 "material_description_before": current_description,
                 "material_description_after": updated_description,
+                "valuation_class_before": current_valuation,
+                "recommended_valuation_class": selected_valuation if changed_valuation else "",
+                "valuation_class_after": selected_valuation,
                 "timestamp": timestamp,
                 "from_status": current_status,
                 "to_status": next_status,
@@ -4291,6 +4440,17 @@ class ApprovalService:
             "last_action_level": ROLE_LEVEL[role],
             "material_description_current": updated_description,
         }
+        # For historical requests without the new columns, capture their
+        # original value before the first L2/L3 correction.
+        # Always persist the original: older rows may have a display-only
+        # fallback reconstructed by get_items_df(), even when the cell is blank.
+        updates["valuation_class_original"] = original_valuation
+        if changed_valuation:
+            updates.update({
+                "valuation_class": selected_valuation,
+                "last_valuation_recommended_level": ROLE_LEVEL[role],
+                "last_valuation_recommended_by": str(user.get("nama", "")),
+            })
         if role == ROLE_L3:
             updates.update({"inventory_classification": classification, "material_sub_category": sub,
                             "material_code_prefix": prefix})
@@ -4300,6 +4460,8 @@ class ApprovalService:
         if next_status == STATUS_APPROVED_FINAL:
             updates["final_approved_at"] = timestamp
             updates["material_description_final"] = updated_description
+            # L4 reads, and confirms without changing, the latest L2/L3 value.
+            updates["valuation_class_final"] = selected_valuation
         if next_status == STATUS_APPROVED_FINAL:
             generated_code = commit_material_final(request_id, resolved_item_no, user, classification, updates, approval_record)
         else:
@@ -4323,7 +4485,9 @@ class ApprovalService:
             f"Item #{resolved_item_no} disetujui {ROLE_TITLES[role]} ({ROLE_LEVEL[role]}). "
             f"Status {current_status} -> {next_status}. Deskripsi terkini: {updated_description}. "
             f"Rekomendasi baru: {recommendation or '-'}. Kode otomatis: {generated_code or '-'}. "
-            f"Inventory Classification: {classification or '-'}; Prefix: {prefix or '-'}.",
+            f"Inventory Classification: {classification or '-'}; Prefix: {prefix or '-'}. "
+            f"Valuation Class: {current_valuation or '-'} -> {selected_valuation or '-'}"
+            f"{' (rekomendasi ' + ROLE_LEVEL[role] + ')' if changed_valuation else ''}.",
         )
         return next_status
 
@@ -4361,6 +4525,9 @@ class ApprovalService:
                 "recommended_material_name": "",
                 "material_description_before": current_description,
                 "material_description_after": current_description,
+                "valuation_class_before": current_valuation_class(item),
+                "recommended_valuation_class": "",
+                "valuation_class_after": current_valuation_class(item),
                 "timestamp": timestamp,
                 "from_status": current_status,
                 "to_status": STATUS_REJECTED,
@@ -5015,6 +5182,8 @@ def build_story(detail: Any, history: pd.DataFrame, verification: dict[str, Any]
         ["Nama Barang Awal", _material_summary(items, "material_name")],
         ["Deskripsi Material Final", _material_summary(items, "material_description_final")],
         ["Material Group", _material_summary(items, "material_group")],
+        ["Valuation Class (awal)", _material_summary(items, "valuation_class_original") or _material_summary(items, "valuation_class")],
+        ["Valuation Class (akhir)", _material_summary(items, "valuation_class_final") or _material_summary(items, "valuation_class")],
         ["Status", status_label(str(header.get("status", "")))],
     ]
     story.append(_key_value_table(info_rows, body))
@@ -5088,7 +5257,11 @@ def build_story(detail: Any, history: pd.DataFrame, verification: dict[str, Any]
             note = safe_text(row.get("note"))
             notes: list[str] = []
             if recommendation != "-":
-                notes.append(f"Rekomendasi: {recommendation}")
+                notes.append(f"Rekomendasi deskripsi: {recommendation}")
+            rec_valuation = safe_text(row.get("recommended_valuation_class"))
+            if rec_valuation != "-":
+                notes.append("Valuation Class: " +
+                             f"{safe_text(row.get('valuation_class_before'))} -> {rec_valuation}")
             if note != "-":
                 notes.append(note)
             approver = safe_text(row.get("approver_name"))
@@ -5693,6 +5866,14 @@ def render_sidebar(user: dict, current_page: str, notification_count: int = 0) -
                 new_page = page
 
         st.markdown('<div class="enterprise-sidebar-divider enterprise-sidebar-actions"></div>', unsafe_allow_html=True)
+        if st.button(
+            'Perbarui data', icon=':material/refresh:',
+            key='enterprise_sidebar_refresh_all', use_container_width=True,
+            help='Ambil perubahan terbaru dari Google Sheets tanpa keluar dari akun.',
+        ):
+            _refresh_data_without_logout(user)
+        if st.session_state.get("data_refreshed_at"):
+            st.caption("Diperbarui: " + str(st.session_state["data_refreshed_at"]))
         with st.popover('Pengaturan akun', use_container_width=True):
             st.markdown(f'**{html.escape(display_name)}**')
             st.caption(role_name)
@@ -6151,8 +6332,7 @@ def render_approval_review_information(role: str, item_row: dict[str, Any], hist
         ("Tahap Proses", workflow_stage_text(item_row)),
     ]
     if role == ROLE_L2:
-        rows += [("Profit Center", item_row.get("profit_center")),
-                 ("Valuation Class", item_row.get("valuation_class"))]
+        rows += [("Profit Center", item_row.get("profit_center"))]
     elif role == ROLE_L3:
         rows += [("Material Group", item_row.get("material_group")),
                  ("Material Type", item_row.get("material_type")),
@@ -6162,6 +6342,20 @@ def render_approval_review_information(role: str, item_row: dict[str, Any], hist
         rows += [("Inventory Classification (L3)",
                   _description_part(item_row.get("inventory_classification", "")) or "Belum diisi PIC Persediaan")]
     _kv(rows)
+    st.markdown("**Perbandingan Valuation Class**")
+    c_orig, c_latest, c_final = st.columns(3, gap="small")
+    with c_orig:
+        st.caption("DARI PEMOHON (AWAL)")
+        st.write(original_valuation_class(item_row) or "-")
+    with c_latest:
+        st.caption("TERKINI / REKOMENDASI")
+        st.write(current_valuation_class(item_row) or "-")
+    with c_final:
+        st.caption("FINAL SETELAH L4")
+        st.write(final_valuation_class(item_row) or "Belum ditetapkan")
+    level_source = _description_part(item_row.get("last_valuation_recommended_level"))
+    if level_source in {"L2", "L3"}:
+        st.caption(f"Rekomendasi Valuation Class terakhir: {history_level_title(level_source)}.")
     if role == ROLE_L4:
         with st.expander("Atribut pelengkap untuk persetujuan final", expanded=False):
             _kv([
@@ -6189,6 +6383,24 @@ def render_approval_review_information(role: str, item_row: dict[str, Any], hist
                 )
         if not has_recommendation:
             st.caption("Belum ada rekomendasi yang mengubah deskripsi dari Site Pengaju.")
+
+        valuation_events = []
+        for _, event in history.iterrows():
+            chosen = _description_part(event.get("recommended_valuation_class"))
+            level = str(event.get("level", "")).upper()
+            if (chosen and level in {"L2", "L3"}
+                    and str(event.get("action", "")).upper() == "APPROVED"):
+                valuation_events.append(
+                    f"{history_level_title(level)} ({level}), "
+                    f"{format_datetime_id(event.get('timestamp'))}: "
+                    f"{_description_part(event.get('valuation_class_before')) or '-'} -> {chosen}"
+                )
+        st.markdown("**Jejak Koreksi Valuation Class**")
+        if valuation_events:
+            for value in valuation_events:
+                st.caption(value)
+        else:
+            st.caption("Belum ada koreksi Valuation Class yang disetujui.")
 
 
 def workflow_progress_html(status: str, history: pd.DataFrame, site: Any = "") -> str:
@@ -6273,7 +6485,11 @@ def render_request_detail(detail, history: pd.DataFrame, *, show_title: bool = T
         _kv([
             ("Profit Center", h.get("profit_center")),
             ("Storage Location", h.get("storage_location")),
-            ("Valuation Class", h.get("valuation_class")),
+            ("Valuation Class", (
+                next(iter({current_valuation_class(row) for _, row in items.iterrows()}))
+                if len({current_valuation_class(row) for _, row in items.iterrows()}) == 1
+                else "Berbeda per item - lihat rincian di bawah"
+            )),
             ("Progres", request_progress_summary(items)),
         ])
         if str(h.get("document_url", "")).startswith("http"):
@@ -6313,6 +6529,11 @@ def render_request_detail(detail, history: pd.DataFrame, *, show_title: bool = T
         st.markdown(_ui_material_comparison(original, current, final), unsafe_allow_html=True)
         st.caption(f'Sumber rekomendasi terakhir: {source} · '
                    f'{len(current)}/{DESCRIPTION_MAX_LENGTH} karakter')
+        st.caption(
+            f"Valuation Class - dari pemohon: {original_valuation_class(item) or '-'} | "
+            f"terkini: {current_valuation_class(item) or '-'} | "
+            f"final: {final_valuation_class(item) or 'Belum ditetapkan'}"
+        )
         with st.expander(f"Alur Lengkap dan Keputusan Item #{no}", expanded=len(items) == 1):
             item_hist = pd.DataFrame()
             if history is not None and not history.empty and "item_no" in history.columns:
@@ -6324,7 +6545,8 @@ def render_request_detail(detail, history: pd.DataFrame, *, show_title: bool = T
             st.write(f"**Posisi proses:** {workflow_stage_text(item)}")
             if not item_hist.empty:
                 cols = ["level", "approver_name", "jabatan", "action", "material_description_before",
-                        "recommended_material_name", "material_description_after", "note", "timestamp"]
+                        "recommended_material_name", "material_description_after", "valuation_class_before",
+                        "recommended_valuation_class", "valuation_class_after", "note", "timestamp"]
                 view = item_hist[[c for c in cols if c in item_hist.columns]].copy()
                 if "level" in view.columns:
                     view["level"] = view["level"].map(lambda v: history_level_title(v, h.get("site")))
@@ -6335,6 +6557,9 @@ def render_request_detail(detail, history: pd.DataFrame, *, show_title: bool = T
                     "material_description_before": "Deskripsi Sebelum Review",
                     "recommended_material_name": "Rekomendasi Baru",
                     "material_description_after": "Deskripsi Sesudah Review",
+                    "valuation_class_before": "Valuation Class Sebelum",
+                    "recommended_valuation_class": "Rekomendasi Valuation Class",
+                    "valuation_class_after": "Valuation Class Sesudah",
                     "note": "Catatan", "timestamp": "Waktu",
                 })
                 render_readonly_table(view)
@@ -6345,7 +6570,8 @@ def render_request_detail(detail, history: pd.DataFrame, *, show_title: bool = T
     if history is None or history.empty:
         st.info("Belum ada riwayat approval.")
     else:
-        cols = ["item_no", "level", "approver_name", "jabatan", "action", "recommended_material_name", "note", "timestamp"]
+        cols = ["item_no", "level", "approver_name", "jabatan", "action", "recommended_material_name",
+                "recommended_valuation_class", "note", "timestamp"]
         view = history[[c for c in cols if c in history.columns]].copy()
         if "level" in view.columns:
             view["level"] = view["level"].map(lambda v: history_level_title(v, h.get("site")))
@@ -6354,6 +6580,7 @@ def render_request_detail(detail, history: pd.DataFrame, *, show_title: bool = T
         view = view.rename(columns={
             "item_no": "Item", "level": "Tahapan", "approver_name": "Petugas",
             "jabatan": "Jabatan Tercatat", "action": "Keputusan", "recommended_material_name": "Rekomendasi Material",
+            "recommended_valuation_class": "Rekomendasi Valuation Class",
             "note": "Catatan", "timestamp": "Tanggal / Waktu",
         })
         render_readonly_table(view)
@@ -7414,8 +7641,11 @@ def render_request_form_page(user: dict, request_service: RequestService, approv
                     part_number = st.text_input(
                         "Part Number *",
                         key=f"req_part_number_{idx}",
-                        placeholder="Contoh: 6205-2RS-C3",
+                        placeholder="Contoh: 6205;2RS;C3",
                         max_chars=DESCRIPTION_MAX_LENGTH,
+                        help="Boleh memakai titik koma (;) untuk memisahkan beberapa bagian Part Number, misalnya 6205;2RS;C3. "
+                             "Tidak boleh ada bagian kosong atau spasi sebelum/sesudah titik koma. "
+                             "Gabungan Merk;Nama Barang;Part Number maksimal 40 karakter.",
                     )
 
                 r2 = st.columns(3, gap="small")
@@ -7445,10 +7675,14 @@ def render_request_form_page(user: dict, request_service: RequestService, approv
                     )
 
             preview = submitted_material_description({"brand": brand, "material_name": material_name, "part_number": part_number})
-            problems = material_description_errors(preview)
+            problems = (material_input_errors(brand, material_name, part_number)
+                        + material_description_errors(preview))
             invalid_descriptions = invalid_descriptions or bool(problems)
             _ui_material_preview(preview, problems)
-            st.caption("Spasi di dalam Brand, Nama Barang, dan Part Number diperbolehkan. Jangan beri spasi sebelum atau sesudah titik koma (;). Maksimal 40 karakter termasuk spasi dan tanda baca.")
+            st.caption("Part Number boleh terdiri dari beberapa bagian dengan pemisah titik koma (;). "
+                       "Merk dan Nama Barang tidak boleh mengandung titik koma. "
+                       "Spasi di dalam setiap bagian diperbolehkan, tetapi tidak di dekat titik koma. "
+                       "Maksimal 40 karakter untuk seluruh deskripsi, termasuk spasi dan tanda baca.")
 
             items.append(
                 {
@@ -7462,7 +7696,7 @@ def render_request_form_page(user: dict, request_service: RequestService, approv
             )
 
         st.markdown('<div class="bima-form-divider"></div>', unsafe_allow_html=True)
-        _panel_head(3, "Atribut SAP & Keuangan", "Kode Plant dan Profit Center otomatis mengikuti Site yang dipilih. Storage Location dan Valuation Class tetap diisi sesuai kebutuhan.")
+        _panel_head(3, "Atribut SAP & Keuangan", "Kode Plant dan Profit Center otomatis dari Site. Valuation Class adalah usulan awal yang dapat dikoreksi pada approval L2 atau L3.")
         profit_center = _profit_center_from_site(site or "")
         r3 = st.columns(4, gap="small")
         with r3[0]:
@@ -7488,11 +7722,12 @@ def render_request_form_page(user: dict, request_service: RequestService, approv
             )
         with r3[3]:
             valuation_class = st.selectbox(
-                "Valuation Class *",
+                "Valuation Class (usulan awal) *",
                 VALUATION_CLASS_OPTIONS,
                 index=None,
                 placeholder="-- Pilih Valuation Class --",
                 key="req_valuation_class",
+                help="Usulan dari pemohon. PIC Keuangan (L2) dan PIC Persediaan (L3) dapat memberikan koreksi sebelum disahkan di L4.",
             )
 
         # The HTML reference does not use a separate Kebutuhan/Deskripsi field.
@@ -7774,11 +8009,11 @@ def render_approval_page(user: dict, request_service: RequestService, approval_s
         ),
         ROLE_L2: (
             "Modul Approval PIC Keuangan (L2)",
-            "Verifikasi atribut administrasi serta keuangan setelah persetujuan PIC Area.",
+            "Verifikasi atribut administrasi dan rekomendasikan Valuation Class bila perlu.",
         ),
         ROLE_L3: (
             "Modul Approval PIC Persediaan (L3)",
-            "Verifikasi material, tetapkan Inventory Classification, dan periksa prefix kode sebelum meneruskan ke Manager Area.",
+            "Verifikasi Valuation Class, tetapkan Inventory Classification, dan periksa prefix kode sebelum L4.",
         ),
         ROLE_L4: (
             "Modul Approval Manager Area (L4)",
@@ -7946,6 +8181,42 @@ def render_approval_page(user: dict, request_service: RequestService, approval_s
                 st.warning("Deskripsi saat ini belum memenuhi standar: " + " ".join(current_problems))
             else:
                 st.success(f"Deskripsi saat ini sesuai format dan batas {DESCRIPTION_MAX_LENGTH} karakter.")
+            # Initial value is proposed by the requester. L2 and L3 can
+            # recommend an item-level correction; it is applied only on APPROVE.
+            valuation_recommendation = ""
+            valuation_selection_missing = False
+            stored_valuation = current_valuation_class(item_row)
+            if role in {ROLE_L2, ROLE_L3}:
+                val_options = list(VALUATION_CLASS_OPTIONS)
+                val_key = (
+                    f"approval_valuation_{level}_{selected_request}_{selected_item_no}_"
+                    f"{hashlib.sha256(stored_valuation.encode()).hexdigest()[:8]}"
+                )
+                selected_valuation = st.selectbox(
+                    "Rekomendasi Valuation Class *",
+                    val_options,
+                    index=val_options.index(stored_valuation) if stored_valuation in val_options else None,
+                    placeholder="Pilih Valuation Class",
+                    key=val_key,
+                    help="Nilai awal berasal dari pemohon. L2 atau L3 boleh mengubahnya; "
+                         "hasil rekomendasi disimpan saat item disetujui.",
+                ) or ""
+                valuation_selection_missing = not bool(selected_valuation)
+                if valuation_selection_missing:
+                    st.warning("Pilih Valuation Class yang valid sebelum menyetujui item.")
+                elif selected_valuation != stored_valuation:
+                    valuation_recommendation = selected_valuation
+                    st.info(
+                        f"Perubahan Valuation Class: {stored_valuation or '-'} -> {selected_valuation}. "
+                        "Akan dicatat saat item disetujui."
+                    )
+                else:
+                    st.caption("Valuation Class saat ini dipertahankan tanpa perubahan.")
+            else:
+                st.caption(
+                    f"Valuation Class: {stored_valuation or 'Belum diisi'} "
+                    "(hanya dapat dikoreksi oleh L2/L3)."
+                )
             classification = ""
             code_mapping_error = False
             if role == ROLE_L3:
@@ -7963,9 +8234,25 @@ def render_approval_page(user: dict, request_service: RequestService, approval_s
                         code_mapping_error = True
                         st.caption("Pilih Inventory Classification sebelum menyetujui item.")
                     else:
-                        sub, prefix = resolve_material_prefix(item_row.get("material_group"), classification, master)
+                        # Live, read-only preview: identical prefix/sequence logic to L4 finalization.
+                        sub, prefix, preview_code = preview_next_material_code(
+                            item_row.get("material_group"), classification
+                        )
                         st.caption(f"Sub Category: {sub} | Prefix: {prefix}")
-                        st.info("Klasifikasi disimpan saat L3 menyetujui item. Kode material lengkap diterbitkan setelah persetujuan L4; nomor urut belum dicadangkan.")
+                        st.markdown(
+                            '<div style="padding:14px 16px; border:1px solid #BFDBFE; '
+                            'border-radius:12px; background:#EFF6FF; margin:10px 0 8px 0;">'
+                            '<div style="font-size:12px; font-weight:700; color:#275980; '
+                            'letter-spacing:.045em;">PRATINJAU KODE MATERIAL SAP</div>'
+                            f'<div style="font-size:23px; font-weight:750; color:#0B3E74; '
+                            f'font-variant-numeric:tabular-nums; padding-top:5px;">{html.escape(preview_code)}</div>'
+                            '</div>', unsafe_allow_html=True,
+                        )
+                        st.caption(
+                            "Pratinjau berdasarkan nomor berikutnya yang tersedia saat ini. "
+                            "Belum dicadangkan; nomor dapat berubah jika ada kode lain terbit "
+                            "sebelum Manager Area (L4) menyetujui."
+                        )
                 except (ValueError, SheetsServiceError) as exc:
                     code_mapping_error = True
                     st.warning(str(exc))
@@ -7989,8 +8276,10 @@ def render_approval_page(user: dict, request_service: RequestService, approval_s
                     key=f"approval_recommendation_{selected_request}_{selected_item_no}",
                     max_chars=DESCRIPTION_MAX_LENGTH,
                     placeholder="BRAND;NAMA BARANG;PART NUMBER",
-                    help="Spasi di dalam bagian diperbolehkan, tetapi tidak sebelum atau sesudah titik koma (;). Tepat dua titik koma; maksimal 40 karakter termasuk spasi dan tanda baca. "
-                         "Rekomendasi L3 akan menggantikan rekomendasi L1 hanya jika L3 menyetujui.",
+                    help="Format BRAND;NAMA BARANG;PART NUMBER, dengan titik koma tambahan diperbolehkan di Part Number. "
+                         "Setiap bagian wajib terisi. Tidak boleh ada spasi sebelum/sesudah titik koma (;). "
+                         "Maksimal 40 karakter termasuk spasi dan tanda baca. "
+                         "Rekomendasi L3 menggantikan rekomendasi L1 hanya jika L3 menyetujui.",
                 )
                 if recommendation:
                     rec_problems = material_description_errors(recommendation)
@@ -8009,7 +8298,9 @@ def render_approval_page(user: dict, request_service: RequestService, approval_s
                     key=f"approval_final_recommendation_{selected_request}_{selected_item_no}",
                     max_chars=DESCRIPTION_MAX_LENGTH,
                     placeholder="BRAND;NAMA BARANG;PART NUMBER",
-                    help="Spasi di dalam bagian diperbolehkan, tetapi tidak sebelum atau sesudah titik koma (;). Maksimal 40 karakter termasuk spasi dan tanda baca. Kosongkan untuk mengesahkan rekomendasi sebelumnya.",
+                    help="Format BRAND;NAMA BARANG;PART NUMBER, dengan titik koma tambahan diperbolehkan di Part Number. "
+                         "Tidak boleh ada bagian kosong atau spasi sebelum/sesudah titik koma (;). "
+                         "Maksimal 40 karakter termasuk spasi dan tanda baca. Kosongkan untuk mengesahkan rekomendasi sebelumnya.",
                 )
                 final_preview = recommendation or current_description
                 final_problems = material_description_errors(final_preview)
@@ -8030,6 +8321,7 @@ def render_approval_page(user: dict, request_service: RequestService, approval_s
             if "approval_processing" not in st.session_state:
                 st.session_state["approval_processing"] = False
             approve_disabled = (st.session_state["approval_processing"]
+                                or valuation_selection_missing
                                 or code_mapping_error
                                 or (needs_recommendation and not recommendation)
                                 or (bool(recommendation) and bool(material_description_errors(recommendation)))
@@ -8060,6 +8352,7 @@ def render_approval_page(user: dict, request_service: RequestService, approval_s
                         item_no=selected_item_no,
                         recommended_material_name=recommendation,
                         inventory_classification=classification if role == ROLE_L3 else "",
+                        recommended_valuation_class=valuation_recommendation,
                     )
                     code_message = ""
                     if next_status == STATUS_APPROVED_FINAL:
@@ -8681,27 +8974,38 @@ def _cookie_signature(data: dict[str, Any]) -> str:
     return hmac.new(_session_signing_key(), payload.encode("utf-8"), "sha256").hexdigest()
 
 def _save_login_cookie() -> None:
+    """Write a signed seven-day session cookie *after* the login rerun.
+
+    A direct st.rerun() immediately after the JS cookie-manager component can
+    interrupt its browser write. Only keep a username in the cookie: the role,
+    area, and account status are always loaded again from Google Sheets.
+    """
+    username = str(st.session_state.get("username", "") or "").strip()
+    if not username:
+        return
     payload = {
         "authenticated": True,
-        "username": st.session_state.get("username", ""),
-        "nama": st.session_state.get("nama", ""),
-        "role": st.session_state.get("role", ""),
-        "jabatan": st.session_state.get("jabatan", ""),
-        "area": st.session_state.get("area", ""),
-        "site": st.session_state.get("site", ""),
-        "email": st.session_state.get("email", ""),
-        "no_hp": st.session_state.get("no_hp", ""),
-        "nomor_pegawai": st.session_state.get("nomor_pegawai", ""),
+        "username": username,
+        "issued_at": now_jakarta().isoformat(),
     }
     payload["signature"] = _cookie_signature(payload)
     cookie_manager.set(
         "pt_bima_session",
-        json.dumps(payload),
+        json.dumps(payload, separators=(",", ":")),
+        key="pt_bima_session_write_v2",
+        path="/",
+        same_site="lax",
+        secure=True,
         expires_at=datetime.now() + timedelta(days=7),
     )
 
+
 def _restore_login_cookie() -> None:
-    # Cookie deletion is asynchronous; never restore a session after explicit logout.
+    """Restore a browser-refresh session without trusting browser-stored roles.
+
+    A temporary Sheets API error is NOT a reason to delete a valid login cookie.
+    The cookie component may also need one browser render before getAll returns.
+    """
     if st.session_state.get("logout_requested", False) or _query_param_value("logged_out") == "1":
         st.session_state["authenticated"] = False
         st.session_state["logged_in"] = False
@@ -8709,28 +9013,61 @@ def _restore_login_cookie() -> None:
         return
     if st.session_state.get("authenticated", False):
         return
-    raw = cookie_manager.get("pt_bima_session")
+    try:
+        raw = cookie_manager.get("pt_bima_session")
+    except Exception:
+        # Browser component may not be ready on the first run after F5.
+        return
     if not raw:
         return
     try:
         data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise PermissionError("Data sesi tidak sesuai.")
         signature = str(data.pop("signature", ""))
         if not signature or not hmac.compare_digest(signature, _cookie_signature(data)):
             raise PermissionError("Cookie login tidak valid.")
-        if not data.get("authenticated") or not str(data.get("username", "")).strip():
+        username = str(data.get("username", "") or "").strip()
+        if not data.get("authenticated") or not username:
             raise PermissionError("Cookie login tidak lengkap.")
-        # Restore server-side account attributes, never browser-provided area/role.
-        account = get_user(str(data["username"]), fresh=True)
-        if not account or account.get("status_akun", "").strip().lower() in {
+        if data.get("issued_at"):
+            issued_at = datetime.fromisoformat(str(data["issued_at"]))
+            if issued_at.tzinfo is None:
+                raise PermissionError("Waktu sesi tidak valid.")
+            age_seconds = (now_jakarta() - issued_at).total_seconds()
+            if age_seconds < -300 or age_seconds > 7 * 86400:
+                raise PermissionError("Sesi login sudah kedaluwarsa.")
+        # Credentials/roles/area are read from the account sheet, not from cookie data.
+        account = get_user(username, fresh=True)
+        if not account or str(account.get("status_akun", "")).strip().lower() in {
             "inactive", "nonaktif", "0", "false", "disabled"
         }:
             raise PermissionError("Akun tidak aktif atau tidak ditemukan.")
+        if account.get("role") not in ALL_ROLES:
+            raise PermissionError("Role akun sudah tidak berlaku.")
         for k in ("username", "nama", "role", "jabatan", "area", "site", "email", "no_hp", "nomor_pegawai"):
             st.session_state[k] = str(account.get(k, ""))
         st.session_state["authenticated"] = True
         st.session_state["logged_in"] = True
+        # Refresh the cookie after restoring old-format sessions, without an
+        # immediate rerun that would interrupt the cookie component.
+        if "issued_at" not in data:
+            st.session_state["persist_auth_cookie_pending"] = True
+        st.session_state.pop("auth_restore_warning", None)
+    except SheetsServiceError:
+        st.session_state["auth_restore_warning"] = (
+            "Koneksi Google Sheets sedang terganggu. Sesi login tersimpan; "
+            "coba muat ulang halaman beberapa saat lagi."
+        )
+    except (ValueError, TypeError, PermissionError):
+        # Only remove an explicitly invalid/expired/deactivated session.
+        st.session_state.pop("auth_restore_warning", None)
+        _clear_login_cookie()
     except Exception:
-        cookie_manager.delete("pt_bima_session")
+        # Do not destroy a valid cookie because of an unexpected backend error.
+        st.session_state["auth_restore_warning"] = (
+            "Pemulihan sesi belum berhasil. Silakan perbarui halaman."
+        )
 
 def _clear_login_cookie() -> None:
     # Expire even when CookieManager has not loaded its browser snapshot yet.
@@ -10311,9 +10648,10 @@ def _set_authenticated_user(user: dict) -> None:
     for key in ["username", "nama", "role", "jabatan", "area", "site", "email", "no_hp", "nomor_pegawai"]:
         st.session_state[key] = str(user.get(key, ""))
     st.session_state["current_page"] = PAGE_DASHBOARD
-    # Signed cookie preserves login after a browser refresh; area and role are
-    # still reloaded from the server when the cookie is restored.
-    _save_login_cookie()
+    # Defer writing the browser cookie until the first authenticated page is
+    # rendered. An immediate st.rerun() from the login form otherwise cancels
+    # the JavaScript component before it persists the cookie.
+    st.session_state["persist_auth_cookie_pending"] = True
 
 
 def _current_user() -> dict:
@@ -10323,6 +10661,37 @@ def _current_user() -> dict:
     }
     # Also migrate still-valid browser cookies from old role assignments.
     return _canonical_user(account)
+
+
+def _refresh_data_without_logout(user: dict) -> None:
+    """Reload Sheets values for the current user without clearing login/forms.
+
+    This also refreshes the master-code snapshot used by L3 previews. Avoid
+    global st.cache_resource clears, which would discard Google connections.
+    """
+    clear_data_cache()
+    _cached_material_code_master.clear()
+    # Do NOT reset final_code_reconciliation_v3_csv here: doing so would trigger
+    # automatic code allocation when the user only requested a data refresh.
+    # Refresh the current account assignment in case Area or Role was edited.
+    username = str(st.session_state.get("username", "") or "").strip()
+    try:
+        account = get_user(username, fresh=True)
+        if not account or str(account.get("status_akun", "")).strip().lower() in {
+            "inactive", "nonaktif", "0", "false", "disabled"
+        }:
+            st.error("Akun sudah tidak aktif. Hubungi administrator sistem.")
+            _logout(user)
+            return
+        for k in ("username", "nama", "role", "jabatan", "area", "site", "email", "no_hp", "nomor_pegawai"):
+            st.session_state[k] = str(account.get(k, ""))
+    except SheetsServiceError as exc:
+        # Preserve the session if the Sheet is temporarily unavailable.
+        st.session_state["data_refresh_error"] = str(exc)
+    else:
+        st.session_state.pop("data_refresh_error", None)
+        st.session_state["data_refreshed_at"] = now_jakarta().strftime("%H:%M:%S WIB")
+    st.rerun()
 
 
 def _logout(user: dict) -> None:
@@ -10343,6 +10712,13 @@ def _logout(user: dict) -> None:
 
 
 def _render_app() -> None:
+    # The first authenticated render is not immediately rerun, allowing the
+    # browser cookie component time to complete its write.
+    if st.session_state.pop("persist_auth_cookie_pending", False):
+        try:
+            _save_login_cookie()
+        except Exception:
+            st.warning("Login berhasil, tetapi penyimpanan sesi browser belum tersedia.")
     st.session_state["theme_mode"] = "light"
     _inject_logged_in_css()
     _inject_usability_css()
@@ -10365,6 +10741,8 @@ def _render_app() -> None:
     request_service = RequestService()
     approval_service = ApprovalService(request_service)
     profile_service = ProfileService()
+    if st.session_state.get("data_refresh_error"):
+        st.warning("Pembaruan data belum selesai: " + str(st.session_state.pop("data_refresh_error")))
 
     if not st.session_state.get("worksheets_checked_material_code_v1", False):
         with st.spinner("Menyiapkan struktur data aplikasi..."):
@@ -10468,7 +10846,7 @@ def _render_app() -> None:
     if normalize_role(user.get("role", "")) == ROLE_L3:
         if st.session_state.get("corrected_code_six_digit_count") is not None:
             count = st.session_state.pop("corrected_code_six_digit_count")
-            st.success(f"{count} kode otomatis berhasil disesuaikan menjadi 6 digit. Nomor urut tidak berubah.")
+            st.success(f"{count} kode otomatis berhasil disesuaikan dengan rumus Excel. Nomor urut tidak berubah.")
         if current_page == PAGE_APPROVAL:
             render_legacy_automatic_code_format(user, request_service)
         outcomes = st.session_state.pop("batch_material_outcomes_v2", [])
@@ -10518,6 +10896,13 @@ _verify_token = _query_param_value("token")
 if _verify_request:
     _render_public_verification_page(_verify_request, _verify_version, _verify_token)
 elif not st.session_state.get("authenticated", False):
-    _render_login()
+    warning = st.session_state.get("auth_restore_warning")
+    if warning:
+        st.warning(warning)
+        if st.button("Coba pulihkan sesi", key="retry_auth_cookie_restore", icon=":material/refresh:"):
+            st.session_state.pop("auth_restore_warning", None)
+            st.rerun()
+    else:
+        _render_login()
 else:
     _render_app()
